@@ -5,6 +5,8 @@ It follows the original's ``EWorkflow.iterateExecution`` and ``EProvenance``:
 * An activity is BLOCKED until every activity it depends on has FINISHED. Then its input is
   loaded (a dataset, or its upstream output) and, in the same transaction, its activations are
   generated and it becomes RUNNING. A query activity runs its SQL instead and FINISHES.
+* Under DYN_FTF and STA_FTF a MAP fed by a MAP is PIPELINED as soon as that MAP starts: each
+  output tuple is handed on, with its activation, in the transaction that stores it.
 * An activation is READY, then RUNNING once a worker claims it. When it fails it goes back to
   READY until it has failed ``max_failure`` times, then it is FINISHED_WITH_ERROR.
 * An activity FINISHES when all its activations are FINISHED or FINISHED_WITH_ERROR. With
@@ -25,6 +27,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from sqlalchemy import Connection
+
 from scicumulus.engine.dataset import DatasetError, read_dataset
 from scicumulus.engine.planning import PROGRAM_OPERATORS, InputTuple, build_task, plan_activations
 from scicumulus.engine.query import QueryError, run_query
@@ -38,7 +42,7 @@ from scicumulus.engine.records import (
     now,
 )
 from scicumulus.engine.values import FieldValueError, Value, parse_value
-from scicumulus.model import Activity, ExecModel, Operator, Status, WorkflowSpec
+from scicumulus.model import Activity, Operator, Status, WorkflowSpec
 from scicumulus.provenance.store import ProvenanceStore
 from scicumulus.runner.task import ActivationResult, ActivationTask
 
@@ -48,6 +52,29 @@ LOST_LIMIT = 3
 REDUNDANCY_INTERVAL = 15.0
 # an activation running longer than mean + SLOW_DEVIATIONS * stddev of its activity gets a copy
 SLOW_DEVIATIONS = 2.33
+
+
+# activities that have activations to run (PIPELINED: a MAP fed by the MAP before it, FTF)
+ACTIVE = (Status.RUNNING, Status.PIPELINED)
+
+
+def pipeline_links(spec: WorkflowSpec) -> dict[str, str]:
+    """FTF pipelines, as in the original: upstream MAP tag → the first MAP that reads its output.
+
+    Only MAP → MAP links are pipelined; any other activity waits for its dependencies to finish.
+    """
+    links: dict[str, str] = {}
+    activities = spec.conceptual.activities
+    for activity in reversed(activities):  # the first dependent MAP in the file wins
+        if activity.operator is not Operator.MAP:
+            continue
+        upstream = activity.inputs[0].dependency
+        if upstream is None:
+            continue
+        source = spec.conceptual.activity(upstream)
+        if source is not None and source.operator is Operator.MAP:
+            links[source.tag] = activity.tag
+    return links
 
 
 class ExecutionError(RuntimeError):
@@ -134,13 +161,9 @@ class Coordinator:
         self.started = time.monotonic()
         self.redundancy_interval = redundancy_interval
         self.last_redundancy_check = self.started
-        model = spec.execution.exec_model
-        if model.is_pipelined:
-            self._emit(
-                "warning",
-                f"{model} pipelines MAP activities; pipelining is not implemented yet, so this "
-                f"execution runs as {ExecModel.STA_FAF if model is ExecModel.STA_FTF else ExecModel.DYN_FAF}",
-            )
+        # FTF: upstream MAP tag → the MAP that gets its tuples one by one, and back (set by open)
+        self.pipeline: dict[str, str] = {}
+        self.pipelined_from: dict[str, str] = {}
 
     # -- setup -----------------------------------------------------------------------------------
     def open(self) -> None:
@@ -156,7 +179,15 @@ class Coordinator:
             else:
                 self.ewkfid, self.resumed = existing, True
             rows = self.records.activities(conn, self.ewkfid, registration)
-            unfinished = [r.actid for r in rows.values() if r.status is Status.RUNNING]
+            # a pipelined activity stays pipelined if the execution resumes with a FAF model
+            pipelined = self.spec.execution.exec_model.is_pipelined
+            self.pipeline = {
+                up: down
+                for up, down in pipeline_links(self.spec).items()
+                if pipelined or rows[down].status is Status.PIPELINED
+            }
+            self.pipelined_from = {down: up for up, down in self.pipeline.items()}
+            unfinished = [r.actid for r in rows.values() if r.status in ACTIVE]
             requeued = self.records.requeue_running(conn, unfinished) if self.resumed else 0
             retried = self.records.retry_failed(conn, unfinished) if self.resumed else 0
         for activity in self.spec.conceptual.activities:
@@ -173,7 +204,7 @@ class Coordinator:
             self._emit("execution", f"execution {self.exec_tag} (id {self.ewkfid}) in {self.store.location}")
         with self.store.db.begin() as conn:
             for act in self.acts.values():
-                if act.status is Status.RUNNING and act.model.operator in PROGRAM_OPERATORS:
+                if act.status in ACTIVE and act.model.operator in PROGRAM_OPERATORS:
                     act.total = sum(self.records.activation_counts(conn, act.actid).values())
         self._advance()
 
@@ -197,6 +228,14 @@ class Coordinator:
         while changed and self.aborted is None:
             changed = False
             for act in self.acts.values():
+                upstream = self.pipelined_from.get(act.model.tag)
+                if (
+                    act.status is Status.BLOCKED
+                    and upstream is not None
+                    and self.acts[upstream].status in ACTIVE
+                ):
+                    self._start_pipelined(act, self.acts[upstream])
+                    changed = True
                 if act.status is Status.BLOCKED and all(
                     self.acts[d].status is Status.FINISHED for d in act.model.dependencies
                 ):
@@ -205,7 +244,7 @@ class Coordinator:
                 if act.status is Status.RUNNING and act.model.operator.is_query:
                     self._run_query(act)
                     changed = True
-                if act.status is Status.RUNNING and act.model.operator in PROGRAM_OPERATORS:
+                if act.status in ACTIVE and act.model.operator in PROGRAM_OPERATORS:
                     changed |= self._check_finished(act)
 
     def _prepare(self, act: _Activity) -> None:
@@ -247,6 +286,35 @@ class Coordinator:
             else:
                 self._emit("activity", f"{model.tag} ({model.operator}): {loaded} input tuple(s)", model.tag)
 
+    def _start_pipelined(self, act: _Activity, upstream: _Activity) -> None:
+        """FTF: a MAP after a MAP starts with it and gets each of its output tuples as it is stored."""
+        with self.store.db.begin() as conn:
+            act.status = Status.PIPELINED
+            self.records.set_activity_status(conn, act.actid, Status.PIPELINED, starttime=now())
+            fed = 0
+            if self.records.count(conn, self.ewkfid, upstream.model.outputs[0]):
+                # outputs stored before (an execution started as FAF, resumed as FTF): hand them all on
+                fed = self._feed(conn, act, upstream, None)
+        self._emit(
+            "activity",
+            f"{act.model.tag} ({act.model.operator}): pipelined, it gets the tuples of "
+            f"{upstream.model.tag} as they are produced" + (f" ({fed} already)" if fed else ""),
+            act.model.tag,
+        )
+
+    def _feed(self, conn: Connection, act: _Activity, upstream: _Activity, oks: range | None) -> int:
+        """Copy upstream output tuples into a pipelined activity's input and plan their activations."""
+        relation = act.model.inputs[0]
+        fields = act.model.fields_of(relation)
+        self.records.propagate(conn, self.ewkfid, relation, fields, upstream.model.outputs[0], oks)
+        tuples = self.records.input_tuples(conn, self.ewkfid, relation, fields, oks)
+        if oks is None:  # everything so far, except what was already planned
+            tuples = tuples[act.total :]
+        planned = plan_activations(act.model, tuples, self.spec.expdir, start=act.total)
+        self.records.insert_activations(conn, act.actid, act.model, planned)
+        act.total += len(planned)
+        return len(planned)
+
     def _run_query(self, act: _Activity) -> None:
         model = act.model
         try:
@@ -261,6 +329,9 @@ class Coordinator:
         self._emit("activity", f"{model.tag} finished: the query returned {len(tuples)} tuple(s)", model.tag)
 
     def _check_finished(self, act: _Activity) -> bool:
+        upstream = self.pipelined_from.get(act.model.tag)
+        if act.status is Status.PIPELINED and upstream and self.acts[upstream].status is not Status.FINISHED:
+            return False  # more tuples may come
         with self.store.db.begin() as conn:
             counts = self.records.activation_counts(conn, act.actid)
             pending = counts.get(Status.READY, 0) + counts.get(Status.RUNNING, 0)
@@ -297,10 +368,12 @@ class Coordinator:
             return []
         machineid = self.machine(hostname or socket.gethostname(), address)
         dynamic = self.spec.execution.exec_model.is_dynamic
-        for act in self.acts.values():
-            if act.status is not Status.RUNNING or act.model.operator not in PROGRAM_OPERATORS:
+        # FTF: later activities first, so that a tuple goes through the pipeline before new ones start
+        order = reversed(self.acts.values()) if self.pipeline else iter(self.acts.values())
+        for act in order:
+            if act.status not in ACTIVE or act.model.operator not in PROGRAM_OPERATORS:
                 continue
-            limit = 1 if dynamic else max(1, act.total // self.capacity)
+            limit = 1 if dynamic else max(1, self._expected(act) // self.capacity)
             with self.store.db.begin() as conn:
                 claimed = self.records.claim(
                     conn,
@@ -328,6 +401,12 @@ class Coordinator:
                     self.running[c.taskid, c.attempt] = worker
             return tasks
         return []
+
+    def _expected(self, act: _Activity) -> int:
+        """How many activations an activity will have: a pipelined one, as many as its head."""
+        while act.status is Status.PIPELINED and act.model.tag in self.pipelined_from:
+            act = self.acts[self.pipelined_from[act.model.tag]]
+        return act.total
 
     def complete(self, result: ActivationResult) -> bool:
         """Store an activation's result: its output tuples, or a failure (retried if attempts remain).
@@ -372,6 +451,9 @@ class Coordinator:
                 self.records.store_files(conn, act.actid, result, operations)
                 self.records.close_attempt(conn, result, SUCCEEDED)
                 self.records.finish_activation(conn, result, Status.FINISHED, tries)
+                downstream = self.pipeline.get(act.model.tag)
+                if downstream is not None and self.acts[downstream].status is Status.PIPELINED:
+                    self._feed(conn, self.acts[downstream], act, oks)
                 for copy in self._attempts_of(result.taskid):  # copies that lost the race stop
                     del self.running[result.taskid, copy]
                     self.records.end_attempt(
@@ -463,7 +545,7 @@ class Coordinator:
         moment = now()
         with self.store.db.begin() as conn:
             for act in self.acts.values():
-                if act.status is not Status.RUNNING or act.model.operator not in PROGRAM_OPERATORS:
+                if act.status not in ACTIVE or act.model.operator not in PROGRAM_OPERATORS:
                     continue
                 durations = self.records.finished_durations(conn, act.actid)
                 if not durations:

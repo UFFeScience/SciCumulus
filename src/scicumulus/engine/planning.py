@@ -40,13 +40,18 @@ class PlannedActivation:
         return self.keys[-1]
 
 
-def plan_activations(activity: Activity, tuples: list[InputTuple], expdir: Path) -> list[PlannedActivation]:
+def plan_activations(
+    activity: Activity, tuples: list[InputTuple], expdir: Path, start: int = 0
+) -> list[PlannedActivation]:
+    """Activations for ``tuples``, numbered from ``start`` (pipelined MAPs get tuples a few at a time)."""
     if activity.operator not in PROGRAM_OPERATORS:
         raise ValueError(f"{activity.operator} activities run SQL, not activations")
     folder = expdir / activity.tag
     if activity.operator is not Operator.REDUCE:
         ordered = sorted(tuples, key=lambda t: t.ik)
-        return [PlannedActivation(n, folder / str(n), [t.ik]) for n, t in enumerate(ordered)]
+        return [PlannedActivation(n, folder / str(n), [t.ik]) for n, t in enumerate(ordered, start)]
+    if start:
+        raise ValueError("REDUCE activities are planned at once")
 
     operands = [o.lower() for o in activity.operands]
 

@@ -170,22 +170,40 @@ class ExecutionRecords:
         return len(rows)
 
     def propagate(
-        self, conn: Connection, ewkfid: int, relation: Relation, fields: list[FieldDecl], upstream: Relation
+        self,
+        conn: Connection,
+        ewkfid: int,
+        relation: Relation,
+        fields: list[FieldDecl],
+        upstream: Relation,
+        oks: range | None = None,
     ) -> int:
-        """Fill a dependent input with its upstream output: the input's ``ik`` is the output's ``ok``."""
+        """Fill a dependent input with its upstream output: the input's ``ik`` is the output's ``ok``.
+
+        ``oks`` limits it to some output tuples (pipelining hands them on as they are produced).
+        """
         target, source = self.table(relation), self.table(upstream)
         columns = [f.key for f in fields]
         selected: list[Any] = [source.c.ewkfid, source.c.ok]
         selected += [source.c[c] if c in source.c else null() for c in columns]
         query = select(*selected).where(source.c.ewkfid == ewkfid).order_by(source.c.ok)
+        if oks is not None:
+            query = query.where(source.c.ok >= oks.start, source.c.ok < oks.stop)
         result = conn.execute(insert(target).from_select(["ewkfid", "ik", *columns], query))
         return result.rowcount
 
     def input_tuples(
-        self, conn: Connection, ewkfid: int, relation: Relation, fields: list[FieldDecl]
+        self,
+        conn: Connection,
+        ewkfid: int,
+        relation: Relation,
+        fields: list[FieldDecl],
+        iks: range | None = None,
     ) -> list[InputTuple]:
         table = self.table(relation)
         query = select(table.c.ik, *(table.c[f.key] for f in fields)).where(table.c.ewkfid == ewkfid)
+        if iks is not None:
+            query = query.where(table.c.ik >= iks.start, table.c.ik < iks.stop)
         return [
             InputTuple(row[0], {f.key: row[i + 1] for i, f in enumerate(fields)})
             for row in conn.execute(query.order_by(table.c.ik))

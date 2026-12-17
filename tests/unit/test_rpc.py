@@ -209,6 +209,20 @@ def test_two_workers_share_an_execution(tmp_path: Path, store: ProvenanceStore, 
     assert not c.worker_errors
 
 
+def test_workers_pipeline_tuples(tmp_path: Path, store: ProvenanceStore, cluster: Any) -> None:
+    from tests.unit.test_pipeline import activity_times, first_start, three_maps
+
+    spec = three_maps(tmp_path / "wf", "DYN_FTF")
+    c = cluster(spec)
+    c.add_worker("w-a")
+    c.add_worker("w-b")
+    summary = c.wait()
+    assert summary.finished and summary.failed_activations == 0
+    assert sorted(rows(store, spec, "SELECT id, t2 FROM oact3")) == [(float(i), 8.0 * i) for i in range(1, 5)]
+    assert first_start(store, spec, "act3") < activity_times(store, spec)["act1"][2]
+    assert not c.worker_errors
+
+
 def test_worker_names_are_made_unique(tmp_path: Path, cluster: Any) -> None:
     c = cluster(six(tmp_path / "wf"))
     stub, _ = c.stub()

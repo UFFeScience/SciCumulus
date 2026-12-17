@@ -430,13 +430,6 @@ def test_static_model_gives_each_slot_its_share(tmp_path: Path, store: Provenanc
     assert run_local(spec, store, cores=2, exec_tag="sta").finished
 
 
-def test_pipelined_models_run_first_activity_first_for_now(tmp_path: Path, store: ProvenanceStore) -> None:
-    spec = chain(tmp_path / "wf", execution='execmodel="DYN_FTF"')
-    events: list[Event] = []
-    assert run_local(spec, store, on_event=events.append).finished
-    assert events[0].kind == "warning" and "pipelining is not implemented yet" in events[0].message
-
-
 def test_late_and_duplicate_results_are_ignored(tmp_path: Path, store: ProvenanceStore) -> None:
     from scicumulus.runner import run_activation
 

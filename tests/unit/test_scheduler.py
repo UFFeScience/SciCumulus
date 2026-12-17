@@ -410,12 +410,17 @@ def test_cancel_stops_running_commands(tmp_path: Path, store: ProvenanceStore) -
             fields=[("ID", "io"), ("T1", "i"), ("T2", "io")],
         ),
     )
-    timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT))  # Ctrl-C
-    timer.start()
-    started = time.monotonic()
-    with pytest.raises(KeyboardInterrupt):
-        run_local(spec, store)
-    assert time.monotonic() - started < 5
+    # a background job (pytest ... &) starts with SIGINT ignored: give it Python's Ctrl-C handler
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT))  # Ctrl-C
+        timer.start()
+        started = time.monotonic()
+        with pytest.raises(KeyboardInterrupt):
+            run_local(spec, store)
+        assert time.monotonic() - started < 5
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 def test_static_model_gives_each_slot_its_share(tmp_path: Path, store: ProvenanceStore) -> None:

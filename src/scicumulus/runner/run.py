@@ -28,6 +28,7 @@ from pathlib import Path
 
 from scicumulus.engine.values import FieldValueError, parse_value, replace_tags
 from scicumulus.model import FieldType, FileOperation, Operator
+from scicumulus.runner.guard import guard
 from scicumulus.runner.task import ActivationResult, ActivationTask, ProducedFile
 
 RELATION_FILE = "ERelation.txt"
@@ -137,6 +138,7 @@ def _execute(command: str, workspace: Path, timeout: float | None, cancel: threa
             stderr=err,
             start_new_session=True,  # its own process group, so all of it can be stopped
         )
+        guard.watch(process.pid)  # stopped even if this process is killed outright
         try:
             code = _wait(process, timeout, cancel)
         except subprocess.TimeoutExpired:
@@ -147,6 +149,8 @@ def _execute(command: str, workspace: Path, timeout: float | None, cancel: threa
         except BaseException:
             _kill_group(process)
             raise
+        finally:
+            guard.release(process.pid)
     return 128 - code if code < 0 else code  # killed by a signal: 128 + signal, as bash reports it
 
 

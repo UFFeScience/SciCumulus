@@ -160,6 +160,14 @@ until the step that implements it, which adds a test for it.
       sees), and `eactivation_attempt.worker` names the worker that ran each attempt.
     - An optional shared token (`--token`, `SCICUMULUS_TOKEN`) is checked on every call. There
       is no TLS yet.
+    - A worker ends with its execution, or with `--persistent` waits for the next
+      coordinator at the same address, as the original's MPJ daemons stayed up between runs.
+      A coordinator whose execution is over answers a new worker's `Register` with `over`
+      instead of adding it, so a persistent worker does not join the run that just ended.
+    - `docker-compose.yml` runs PostgreSQL, a coordinator and persistent workers, each in its
+      own container, on a shared folder; `docker compose up --exit-code-from coordinator`
+      ends with the execution. This is new: the original had no Docker files, and its
+      machines were listed by hand in `machines.conf`.
 12. **Redundancy, reliability and killed processes** *(implemented: `scicumulus.engine.coordinator`,
     `scicumulus.rpc.server`, `scicumulus.runner.guard`)*.
     - `redundancy="true"` works as in the original: every 15 s, an activation that has been

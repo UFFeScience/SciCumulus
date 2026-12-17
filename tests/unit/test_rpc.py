@@ -40,6 +40,7 @@ class Cluster:
     ) -> None:
         self.events: list[Event] = []
         reliability_interval = kw.pop("reliability_interval", 30.0)
+        listen = kw.pop("listen", "127.0.0.1:0")
         self.coordinator = Coordinator(spec, store, on_event=self.events.append, **kw)
         self.coordinator.open()
         self.service = CoordinatorService(
@@ -64,7 +65,7 @@ class Cluster:
             try:
                 self.summary = serve(
                     self.coordinator,
-                    listen="127.0.0.1:0",
+                    listen=listen,
                     lease=lease,
                     token=token,
                     on_event=self.events.append,
@@ -129,7 +130,7 @@ def cluster(store: ProvenanceStore) -> Iterator[Callable[..., Cluster]]:
         c.thread.join(10)
 
 
-def six(folder: Path, command: str = SLOW) -> WorkflowSpec:
+def six(folder: Path, command: str = SLOW, n: int = 6, **kw: Any) -> WorkflowSpec:
     """One MAP activity with six tuples, then a MAP that doubles again."""
     return workflow(
         folder,
@@ -143,7 +144,8 @@ def six(folder: Path, command: str = SLOW) -> WorkflowSpec:
             fields=[("ID", "io"), ("T2", "io")],
             dependency="act1",
         ),
-        dataset="ID;T2\n" + "".join(f"{i};{i}\n" for i in range(6)),
+        dataset="ID;T2\n" + "".join(f"{i};{i}\n" for i in range(n)),
+        **kw,
     )
 
 
@@ -221,6 +223,54 @@ def test_workers_pipeline_tuples(tmp_path: Path, store: ProvenanceStore, cluster
     assert sorted(rows(store, spec, "SELECT id, t2 FROM oact3")) == [(float(i), 8.0 * i) for i in range(1, 5)]
     assert first_start(store, spec, "act3") < activity_times(store, spec)["act1"][2]
     assert not c.worker_errors
+
+
+def test_a_persistent_worker_serves_one_execution_after_another(
+    tmp_path: Path, store: ProvenanceStore, cluster: Any
+) -> None:
+    first = cluster(six(tmp_path / "a"))
+    messages: list[str] = []
+    node = Worker(first.target, slots=2, name="standing", persistent=True, on_event=messages.append)
+    thread = threading.Thread(target=node.run, daemon=True)
+    thread.start()
+    assert first.wait().finished
+    assert thread.is_alive() and not node.worker_id  # it left, and waits for the next coordinator
+    second_spec = six(tmp_path / "b", tag="other")
+    second = cluster(second_spec, listen=first.target)  # a new coordinator at the same address
+    assert second.wait().finished
+    node.shutdown()
+    thread.join(10)
+    assert not thread.is_alive()
+    assert node.completed == 24  # 12 activations in each execution
+    by_execution = rows(
+        store, second_spec, "SELECT w.tag, a.worker, count(*) FROM public.eactivation_attempt a "
+        "JOIN public.eactivation e ON a.taskid = e.taskid JOIN public.eactivity t ON e.actid = t.actid "
+        "JOIN public.eworkflow w ON t.wkfid = w.ewkfid GROUP BY w.tag, a.worker",
+    )  # fmt: skip
+    assert sorted(by_execution) == [("other", "standing", 12), ("wf", "standing", 12)]
+    assert sum(m.startswith("joined ") for m in messages) == 2
+
+
+def test_a_worker_that_joins_a_finished_execution_exits(tmp_path: Path, store: ProvenanceStore) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    spec = six(tmp_path / "wf", n=0)  # no tuples: over as soon as it opens
+    coordinator = Coordinator(spec, store)
+    coordinator.open()
+    assert coordinator.done
+    service = CoordinatorService(coordinator, lease=30.0)
+    server = grpc.server(ThreadPoolExecutor(max_workers=4))
+    pb_grpc.add_CoordinatorServicer_to_server(service, server)  # type: ignore[no-untyped-call]
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    try:
+        messages: list[str] = []
+        node = Worker(f"127.0.0.1:{port}", slots=1, on_event=messages.append)
+        assert node.run() == 0
+        assert messages == ["execution wf-1 of wf is already over"]
+        assert not service.workers
+    finally:
+        server.stop(0)
 
 
 def test_worker_names_are_made_unique(tmp_path: Path, cluster: Any) -> None:

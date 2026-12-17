@@ -1,0 +1,75 @@
+# Cluster mode on one machine: PostgreSQL, a coordinator and two workers.
+#
+#   docker compose build
+#   docker compose up --exit-code-from coordinator
+#
+# runs examples/example_1 and exits with the coordinator's status (0: every activation
+# finished). Settings, from the environment or a .env file next to this file:
+#
+#   SCICUMULUS_WORKDIR   folder shared by every container at /work   (default: ./examples)
+#   SCICUMULUS_WORKFLOW  workflow folder in it, with a SciCumulus.xml (default: example_1)
+#   SCICUMULUS_EXEC_TAG  execution tag (default: the file's); running a tag again resumes it
+#   SCICUMULUS_WORKERS   worker containers (default: 2); SCICUMULUS_SLOTS: slots each (2)
+#   SCICUMULUS_UID/_GID  user that writes in the shared folder (default: 1000)
+#   SCICUMULUS_TOKEN     shared secret between the coordinator and the workers (default: none)
+#   SCICUMULUS_DB_PASSWORD  password of the PostgreSQL user (default: scicumulus)
+#
+# The provenance stays in the "provenance" volume: query it with
+#   docker compose run --rm coordinator query /work/example_1/SciCumulus.xml "SELECT * FROM omod1act2"
+# and remove everything with "docker compose down -v".
+
+name: scicumulus
+
+x-scicumulus: &scicumulus
+  image: scicumulus:latest
+  user: "${SCICUMULUS_UID:-1000}:${SCICUMULUS_GID:-1000}"
+  volumes:
+    - ${SCICUMULUS_WORKDIR:-./examples}:/work
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: scicumulus
+      POSTGRES_PASSWORD: ${SCICUMULUS_DB_PASSWORD:-scicumulus}
+      POSTGRES_DB: scicumulus
+    volumes:
+      - provenance:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "scicumulus", "-d", "scicumulus"]
+      interval: 1s
+      timeout: 5s
+      retries: 60
+
+  coordinator:
+    <<: *scicumulus
+    build: .
+    command:
+      - coordinator
+      - /work/${SCICUMULUS_WORKFLOW:-example_1}/SciCumulus.xml
+      - --listen
+      - 0.0.0.0:50051
+    environment:
+      SCICUMULUS_DB: postgresql://scicumulus@postgres/scicumulus
+      PGPASSWORD: ${SCICUMULUS_DB_PASSWORD:-scicumulus}
+      SCICUMULUS_EXEC_TAG: ${SCICUMULUS_EXEC_TAG:-}
+      SCICUMULUS_TOKEN: ${SCICUMULUS_TOKEN:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    <<: *scicumulus
+    pull_policy: never  # the coordinator's build makes the image
+    # persistent: a worker waits for the next coordinator instead of exiting, so the
+    # coordinator is the container that exits when the execution is over
+    command: ["worker", "coordinator:50051", "--persistent", "--slots", "${SCICUMULUS_SLOTS:-2}"]
+    environment:
+      SCICUMULUS_TOKEN: ${SCICUMULUS_TOKEN:-}
+    deploy:
+      replicas: ${SCICUMULUS_WORKERS:-2}
+    depends_on:
+      - coordinator
+
+volumes:
+  provenance:

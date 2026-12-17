@@ -39,6 +39,9 @@ message RegisterReply {
   double lease_seconds = 3;
   string workflow = 4;
   string exec_tag = 5;
+  // the execution is already over: the worker was not added (a persistent worker waits for the
+  // next coordinator, any other exits)
+  bool over = 6;
 }
 
 message ClaimRequest {

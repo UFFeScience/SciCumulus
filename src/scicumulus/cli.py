@@ -129,7 +129,12 @@ EXIT_INTERRUPTED = 130
     type=click.IntRange(min=1),
     help="Activations to run at the same time (default: cores of <constraint>, else one per CPU).",
 )
-@click.option("--exec-tag", help="Execution tag (default: workflow_exectag). Running a tag again resumes it.")
+@click.option(
+    "--exec-tag",
+    envvar="SCICUMULUS_EXEC_TAG",
+    help="Execution tag (default: $SCICUMULUS_EXEC_TAG, else workflow_exectag). Running a tag again "
+    "resumes it.",
+)
 @click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
 @click.option("-v", "--verbose", is_flag=True, help="Report every activation.")
 @click.option("-q", "--quiet", is_flag=True, help="Report only the summary and errors.")
@@ -247,7 +252,12 @@ def _print_summary(spec: WorkflowSpec, summary: RunSummary) -> None:
     help="Address and port to serve workers on (port 0: any free port, reported on start).",
 )
 @click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
-@click.option("--exec-tag", help="Execution tag (default: workflow_exectag). Running a tag again resumes it.")
+@click.option(
+    "--exec-tag",
+    envvar="SCICUMULUS_EXEC_TAG",
+    help="Execution tag (default: $SCICUMULUS_EXEC_TAG, else workflow_exectag). Running a tag again "
+    "resumes it.",
+)
 @click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
 @click.option(
     "--lease",
@@ -323,11 +333,27 @@ def coordinator(
     show_default=True,
     help="Seconds to keep trying while the coordinator cannot be reached.",
 )
+@click.option(
+    "--persistent",
+    is_flag=True,
+    help="Keep running: after an execution, or when the coordinator goes away, wait for the next "
+    "coordinator at COORDINATOR (for a standing cluster). --connect-timeout does not apply.",
+)
 @click.option("-q", "--quiet", is_flag=True, help="Report only errors.")
 def worker(
-    address: str, slots: int | None, name: str | None, token: str | None, connect_timeout: float, quiet: bool
+    address: str,
+    slots: int | None,
+    name: str | None,
+    token: str | None,
+    connect_timeout: float,
+    persistent: bool,
+    quiet: bool,
 ) -> None:
-    """Run activations for a coordinator at COORDINATOR (HOST:PORT) until its execution is over."""
+    """Run activations for a coordinator at COORDINATOR (HOST:PORT) until its execution is over.
+
+    With --persistent the worker serves one execution after another until it is stopped (Ctrl-C
+    or SIGTERM); stopped while it waits for work, it exits with status 0.
+    """
 
     def on_event(message: str) -> None:
         if not quiet:
@@ -335,13 +361,22 @@ def worker(
 
     _stop_on_sigterm()
     node = Worker(
-        address, slots=slots, name=name, token=token, connect_timeout=connect_timeout, on_event=on_event
+        address,
+        slots=slots,
+        name=name,
+        token=token,
+        connect_timeout=connect_timeout,
+        persistent=persistent,
+        on_event=on_event,
     )
     try:
         node.run()
     except WorkerError as e:
         raise click.ClickException(str(e)) from e
     except KeyboardInterrupt:
+        if persistent and node.idle:
+            click.echo("stopped", err=True)
+            return
         click.echo("interrupted: the coordinator hands this worker's activations to others", err=True)
         sys.exit(EXIT_INTERRUPTED)
 

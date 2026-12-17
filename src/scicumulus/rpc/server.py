@@ -72,6 +72,12 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
     # -- RPCs ------------------------------------------------------------------------------------
     def Register(self, request: pb.RegisterRequest, context: grpc.ServicerContext) -> pb.RegisterReply:
         with self.cond:
+            if self.coordinator.done:  # closing: a worker that joins now has nothing to do
+                return pb.RegisterReply(
+                    workflow=self.coordinator.spec.conceptual.tag,
+                    exec_tag=self.coordinator.exec_tag,
+                    over=True,
+                )
             base = request.name or request.hostname or "worker"
             worker_id, n = base, 2
             while worker_id in self.workers:

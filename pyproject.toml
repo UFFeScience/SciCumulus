@@ -23,13 +23,18 @@ scicumulus = "scicumulus.cli:main"
 
 [dependency-groups]
 dev = [
+    "boto3>=1.35",
+    "docker>=7.1",
     "grpcio-tools>=1.86.1",
+    "moto[ec2]>=5.1",
     "mypy>=1.13",
     "pytest>=8.3",
     "pytest-timeout>=2.3",
     "ruff>=0.8",
     "testcontainers[postgres]>=4.9",
+    "types-boto3[ec2]>=1.45.2",
     "types-defusedxml>=0.7.0.20260504",
+    "types-docker>=7.2.0.20261217",
     "types-grpcio>=1.86.1.20261217",
     "types-protobuf>=7.36.2.20261217",
 ]

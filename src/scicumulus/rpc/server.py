@@ -349,10 +349,10 @@ def serve(
         on_event(
             Event("execution", f"coordinator {__version__} listening on {listen.rpartition(':')[0]}:{port}")
         )
-    if on_ready is not None:
-        on_ready(port)
     stop = stop or threading.Event()
     try:
+        if on_ready is not None:  # inside the try: if it fails, the server stops
+            on_ready(port)
         with service.cond:
             while not coordinator.done and not stop.is_set():
                 service.cond.wait(min(service.heartbeat, 1.0))

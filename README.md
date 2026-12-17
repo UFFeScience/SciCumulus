@@ -4,11 +4,13 @@ SciCumulus runs scientific workflows made of algebraic activities (Map, SplitMap
 Reduce, Filter, MRQuery), generates their activations from relations of tuples, runs
 them in parallel and records their provenance in a relational database.
 
-This branch reimplements SciCumulus in Python. **It is work in progress**: local mode,
-cluster mode (a coordinator and workers over gRPC, also as Docker Compose) and cloud mode
-(workers on machines from a provider) work, with provenance in SQLite or PostgreSQL. Cloud
-mode is tested with SSH machines simulated locally, Docker containers, and EC2 simulated by
-[moto](https://docs.getmoto.org/), never on a real AWS account. See [Status](#status).
+This branch reimplements SciCumulus in Python. Local mode, cluster mode (a coordinator and
+workers over gRPC, also as Docker Compose) and cloud mode (workers on machines from a
+provider) work, with provenance in SQLite or PostgreSQL, and every test passes. But it has
+run only on one machine, never on a real AWS account (EC2 is simulated with
+[moto](https://docs.getmoto.org/)), and its results have not been compared with the
+original's. [docs/STATUS.md](docs/STATUS.md) says what is done, partial and left out, and
+how fast it is. See also [Status](#status).
 
 - The original Java code is commit `f507250`.
 - What changes, and why: [docs/MIGRATION.md](docs/MIGRATION.md).
@@ -242,4 +244,7 @@ are skipped when Docker is not running. Leave them out with `uv run pytest -m "n
 | Cloud mode: `cloud run/up/status/down`, provider and VM-sizing interfaces, plugins | done |
 | Cloud providers | `static` (SSH) tested with SSH replaced by a local shell; `docker` tested end to end with real containers; `aws` tested only against moto, never on a real AWS account |
 | VM sizing | a fixed sizer (machine count and type from the options or the file); GraspCC's sizing is not ported |
-| Web interface | not yet |
+| Comparison with the original system (same inputs, same outputs) | not done: the original was never run alongside this version |
+| Per-machine CPU benchmark (`emachine.mflopspersecond`) | not ported: the column stays empty |
+| Speed | measured on one machine: about 190 short activations per second in local mode (SQLite), 260 with two workers; see [docs/STATUS.md](docs/STATUS.md#speed) |
+| Web interface | not yet (a mockup exists) |

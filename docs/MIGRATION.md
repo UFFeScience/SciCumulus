@@ -1,8 +1,9 @@
 # Migrating SciCumulus from Java/MPJ to Python
 
 This document records how the original SciCumulus (Java 7, MPJ Express, PostgreSQL)
-is being reimplemented in Python, what was kept, what changed and why. It is updated
-at every step of the migration; sections marked *planned* are not implemented yet.
+is being reimplemented in Python, what was kept, what changed and why. It was updated at
+every step of the migration. What is done, partial and left out, and how it was checked, is in
+[STATUS.md](STATUS.md).
 
 ## Where the original code is
 
@@ -253,7 +254,8 @@ until the step that implements it, which adds a test for it.
       `static`, with SSH replaced by a local shell.
 15. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
     original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
-    clear error when a file is read.
+    clear error when a file is read. Nor is the CPU benchmark that the original ran on each
+    machine (`EMachine` with `ALinpack`): `emachine.mflopspersecond` stays empty.
 
 ## Schema changes
 

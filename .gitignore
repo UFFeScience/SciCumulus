@@ -14,3 +14,4 @@ examples/*/exp/act*/
 examples/*/exp/*.db
 examples/*/exp/*.sqlite
 .DS_Store
+examples/*/exp/.scicumulus/

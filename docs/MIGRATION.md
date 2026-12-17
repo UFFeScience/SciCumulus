@@ -30,7 +30,7 @@ branch removes. Read the original with `git show f507250:<path>` or
 | Original | Python |
 |---|---|
 | `chiron.XMLReader`, `chiron.setup.Reader` | `scicumulus.spec` (reader, validation, writer) and `scicumulus.model` |
-| `SciCumulusSetup` (`chiron.setup`): catalog, relation tables | `scicumulus.provenance` (`scicumulus setup`) |
+| `SciCumulusSetup` (`chiron.setup`): catalog, relation tables; `setup -i` / `-d` | `scicumulus.provenance.ProvenanceStore.register_workflow` / `delete_workflow`; `scicumulus setup [--delete]` |
 | `SciCumulusCore` (`chiron`): `Chiron`, `EBody`, `EHead`, `EListener` | `scicumulus.engine` (scheduler, operators), `scicumulus.runner` (instrument, execute, extract), `scicumulus.rpc` (coordinator and workers over gRPC) |
 | `VSDatabase` `M_DB` / `M_Query`, PL/pgSQL `f_*` | `scicumulus.provenance` (SQLAlchemy Core, SQLite or PostgreSQL) |
 | MPJ ranks, `machines.conf` | a coordinator and pull-based workers with leases and heartbeats |
@@ -80,11 +80,34 @@ until the step that implements it, which adds a test for it.
 8. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
    original) and Windows command handling.
 
-## Schema changes (*planned*)
+## Schema changes
 
-The catalog keeps the original tables, columns and status values (`eworkflow`, `eactivity`,
-`eactivation`, `emachine`, `efile`, `ekeyspace`, `c*`), so existing queries keep working.
-Additions are listed here as they land.
+The catalog keeps the original tables, columns, status values and `'T'`/`'F'` flags
+(`cworkflow`, `cactivity`, `crelation`, `cfield`, `coperand`, `eworkflow`, `eactivity`,
+`eactivation`, `emachine`, `efile`, `ekeyspace`), and each workflow still has its own schema
+with one table per relation (`"workflow-1".omod1act1`: `ewkfid`, `ik`, `ok`, then the fields,
+with the same `_pkey`, `_fk` and `_key_index` names). A test compares the catalog's columns
+with `legacy/database/frigga-chiron.sql`. Queries written for the original keep working.
+
+What changed, and why:
+
+| Change | Why |
+|---|---|
+| The catalog is created and upgraded by Alembic migrations (`public.alembic_version`) instead of a hand-run dump. | One command sets up a database, and later versions can upgrade it. |
+| The PL/pgSQL `f_*` functions are gone; SciCumulus assigns ids itself from `public.scicumulus_sequence` (one row per sequence, same names). | The same code runs on SQLite and PostgreSQL. Only the coordinator writes, so ids stay unique. |
+| Each table draws from its own sequence: `cworkflow` from `cwkfid_seq`, `eworkflow` from `wkfid_seq`, `cactivity` from `cactid_seq`, `eactivity` from `actid_seq`. | The original's functions shared `wkfid_seq` between `cworkflow` and `eworkflow`, and `actid_seq` between `cactivity` and `eactivity`, so ids skipped values. |
+| Relation tables have no `DEFAULT nextval(...)`; `ik` and `ok` come from `<tag>.<relation>_seq` in the same table, starting at 1. | The original created these sequences at 0 and Setup consumed the 0, so the first key was 1 there too. |
+| Single-column primary keys (`actid`, `relid`, `opid`, `taskid`, `fileid`) instead of `(wkfid, actid)` and similar. | The original also had unique indexes on those columns, so nothing that was unique stops being unique. `ekeyspace` refers to `eactivation` by `taskid`. |
+| `text` instead of `varchar(n)` for names, paths, command lines and the `string`/`file` fields of relations. | `eactivation.workspace varchar(150)`, `cfield.fname varchar(20)` and `varchar(250)` file paths failed on long paths and names. |
+| `eworkflow` has a unique `(tag, tagexec)`. | An execution tag identifies the run that `scicumulus run` resumes. |
+| **New table** `eactivation_attempt(taskid, attempt, machineid, worker, slot, starttime, endtime, exitstatus, outcome, error)`. | One row per attempt. `eactivation` keeps only the last one, which hides retries. |
+| No `CLUSTER ON`. | PostgreSQL maintenance with no effect on results. |
+
+**SQLite layout (local mode).** A store folder, by default `.scicumulus/` in the
+experiment directory, holds `main.db` (empty), `public.db` (the catalog, attached as `public`)
+and one `<tag>.db` per workflow (attached as `"<tag>"`). A commit is atomic across these files.
+SQLite attaches at most 10 databases, so a folder holds at most 9 workflows; use another
+folder or PostgreSQL for more.
 
 ## Future work
 

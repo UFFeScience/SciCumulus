@@ -13,6 +13,8 @@ IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # Workflow, execution and activity tags become schema names and directory names.
 TAG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 RESERVED_COLUMNS = frozenset({"ewkfid", "ik", "ok"})
+# The workflow tag names a database schema; these are taken by SQLite or PostgreSQL.
+RESERVED_SCHEMAS = frozenset({"main", "temp", "public", "information_schema", "pg_catalog", "pg_toast"})
 
 
 def validate(spec: WorkflowSpec, error: Callable[[str], SpecError]) -> None:
@@ -20,6 +22,8 @@ def validate(spec: WorkflowSpec, error: Callable[[str], SpecError]) -> None:
     for what, value in (("workflow tag", cw.tag), ("workflow_exectag", ex.exec_tag)):
         if not TAG.match(value):
             raise error(f"{what} {value!r} may only contain letters, digits, '_', '.' and '-'")
+    if key(cw.tag) in RESERVED_SCHEMAS:
+        raise error(f"workflow tag {cw.tag!r} is reserved by the database; choose another tag")
     if ex.max_failure < 1:
         raise error(f"max_failure must be at least 1, not {ex.max_failure}")
     if ex.reliability is not None and not 0.0 <= ex.reliability <= 1.0:

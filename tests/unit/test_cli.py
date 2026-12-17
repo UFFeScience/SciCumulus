@@ -40,3 +40,15 @@ def test_convert_refuses_to_overwrite_the_original() -> None:
     result = CliRunner().invoke(main, ["convert", source, "-o", source])
     assert result.exit_code == 1
     assert "refusing to overwrite" in result.stderr
+
+
+def test_setup_registers_reuses_and_deletes(tmp_path: Path) -> None:
+    source = str(EXAMPLES / "example_3" / "SciCumulus.xml")
+    db = str(tmp_path / "db")
+    runner = CliRunner()
+    first = runner.invoke(main, ["setup", "--db", db, source])
+    assert first.exit_code == 0, first.output
+    assert "registered example_3: 2 activities, 4 relation tables" in first.stdout
+    assert "already registered" in runner.invoke(main, ["setup", "--db", db, source]).stdout
+    assert "deleted example_3" in runner.invoke(main, ["setup", "--db", db, "--delete", source]).stdout
+    assert "not registered" in runner.invoke(main, ["setup", "--db", db, "--delete", source]).stdout

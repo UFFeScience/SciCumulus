@@ -19,6 +19,7 @@ server (cluster mode) serialises calls with a lock.
 from __future__ import annotations
 
 import socket
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -43,6 +44,10 @@ from scicumulus.runner.task import ActivationResult, ActivationTask
 
 # an activation whose worker is lost this many times is given up
 LOST_LIMIT = 3
+# redundancy: how often running activations are compared with the finished ones (as in the original)
+REDUNDANCY_INTERVAL = 15.0
+# an activation running longer than mean + SLOW_DEVIATIONS * stddev of its activity gets a copy
+SLOW_DEVIATIONS = 2.33
 
 
 class ExecutionError(RuntimeError):
@@ -109,6 +114,7 @@ class Coordinator:
         capacity: int = 1,
         restart: bool = False,
         on_event: Callable[[Event], None] | None = None,
+        redundancy_interval: float = REDUNDANCY_INTERVAL,
     ) -> None:
         self.spec = spec
         self.store = store
@@ -124,8 +130,10 @@ class Coordinator:
         self.acts: dict[str, _Activity] = {}
         self._by_actid: dict[int, _Activity] = {}
         self.machines: dict[tuple[str, str], int] = {}
-        self.running: dict[int, tuple[int, str]] = {}  # taskid → (attempt, worker)
+        self.running: dict[tuple[int, int], str] = {}  # (taskid, attempt) → worker
         self.started = time.monotonic()
+        self.redundancy_interval = redundancy_interval
+        self.last_redundancy_check = self.started
         model = spec.execution.exec_model
         if model.is_pipelined:
             self._emit(
@@ -317,7 +325,7 @@ class Coordinator:
                             self.spec, act.model, c.taskid, Path(c.workspace), first, attempt=c.attempt
                         )
                     )
-                    self.running[c.taskid] = (c.attempt, worker)
+                    self.running[c.taskid, c.attempt] = worker
             return tasks
         return []
 
@@ -327,9 +335,7 @@ class Coordinator:
         Returns False for a result that is not taken: a late result of an attempt that was handed
         to another worker, or a duplicate of an activation that has already finished.
         """
-        entry = self.running.get(result.taskid)
-        if entry is not None and entry[0] == result.attempt:
-            del self.running[result.taskid]
+        self.running.pop((result.taskid, result.attempt), None)
         with self.store.db.begin() as conn:
             found = self.records.activation_key(conn, result.taskid)
             act = self._by_actid.get(found[0]) if found else None
@@ -366,14 +372,23 @@ class Coordinator:
                 self.records.store_files(conn, act.actid, result, operations)
                 self.records.close_attempt(conn, result, SUCCEEDED)
                 self.records.finish_activation(conn, result, Status.FINISHED, tries)
+                for copy in self._attempts_of(result.taskid):  # copies that lost the race stop
+                    del self.running[result.taskid, copy]
+                    self.records.end_attempt(
+                        conn, result.taskid, copy, DUPLICATE, f"attempt {result.attempt} finished first"
+                    )
             else:
                 tries += 1
-                status = (
-                    Status.READY if tries < self.spec.execution.max_failure else Status.FINISHED_WITH_ERROR
-                )
                 self.records.close_attempt(conn, result, FAILED)
-                self.records.finish_activation(conn, result, status, tries)
-                again = "will run again" if status is Status.READY else "gave up"
+                if self._attempts_of(result.taskid):
+                    status = Status.RUNNING  # a copy still runs: it decides
+                    self.records.count_failure(conn, result.taskid, tries)
+                    again = "a copy is still running"
+                else:
+                    max_failure = self.spec.execution.max_failure
+                    status = Status.READY if tries < max_failure else Status.FINISHED_WITH_ERROR
+                    self.records.finish_activation(conn, result, status, tries)
+                    again = "will run again" if status is Status.READY else "gave up"
                 self._emit(
                     "activation",
                     f"{act.model.tag}: activation {result.taskid} failed (attempt {result.attempt} of "
@@ -385,10 +400,12 @@ class Coordinator:
         return True
 
     # -- workers ---------------------------------------------------------------------------------
-    def owner(self, taskid: int) -> str | None:
-        """The worker running an activation, if any."""
-        entry = self.running.get(taskid)
-        return None if entry is None else entry[1]
+    def owner(self, taskid: int, attempt: int) -> str | None:
+        """The worker running an attempt of an activation, if it is still running."""
+        return self.running.get((taskid, attempt))
+
+    def _attempts_of(self, taskid: int) -> list[int]:
+        return [attempt for t, attempt in self.running if t == taskid]
 
     def release(self, worker: str, outcome: str, reason: str) -> list[int]:
         """Hand back the activations a worker was running: it left (``interrupted``) or was lost.
@@ -397,15 +414,17 @@ class Coordinator:
         activation whose worker was lost ``LOST_LIMIT`` times is FINISHED_WITH_ERROR, so that a
         program that brings its worker down cannot stop the execution forever.
         """
-        taskids = [t for t, (_, w) in self.running.items() if w == worker]
-        if not taskids:
+        keys = [key for key, w in self.running.items() if w == worker]
+        if not keys:
             return []
         with self.store.db.begin() as conn:
-            for taskid in taskids:
-                attempt, _ = self.running.pop(taskid)
-                status = self.records.release_attempt(
-                    conn, taskid, attempt, outcome, f"{reason} (worker {worker})", LOST_LIMIT
-                )
+            for taskid, attempt in keys:
+                del self.running[taskid, attempt]
+                error = f"{reason} (worker {worker})"
+                if self._attempts_of(taskid):  # a copy still runs: the activation stays RUNNING
+                    self.records.end_attempt(conn, taskid, attempt, outcome, error)
+                    continue
+                status = self.records.release_attempt(conn, taskid, attempt, outcome, error, LOST_LIMIT)
                 found = self.records.activation_key(conn, taskid)
                 assert found is not None
                 act = self._by_actid[found[0]]
@@ -418,7 +437,60 @@ class Coordinator:
                     taskid,
                 )
         self._advance()
-        return taskids
+        return [taskid for taskid, _ in keys]
+
+    # -- redundancy and reliability ----------------------------------------------------------------
+    def tick(self) -> bool:
+        """Periodic work (redundancy); call it every second or so. True when activations became READY."""
+        if not self.spec.execution.redundancy or self.aborted is not None:
+            return False
+        if time.monotonic() - self.last_redundancy_check < self.redundancy_interval:
+            return False
+        self.last_redundancy_check = time.monotonic()
+        return bool(self.copy_slow_activations())
+
+    def copy_slow_activations(self) -> list[int]:
+        """Hand out again the activations that run much longer than their activity's finished ones.
+
+        As in the original (``redundancy="true"``, every 15 s): an activation RUNNING for longer
+        than mean + 2.33 * stddev of the finished activations of its activity counts one failure
+        and becomes READY, so that a copy runs elsewhere while it goes on. The first attempt to
+        finish wins; the others are stopped. Unlike the original, an activation with no attempts
+        left is not given up while it runs.
+        """
+        copied = []
+        max_failure = self.spec.execution.max_failure
+        moment = now()
+        with self.store.db.begin() as conn:
+            for act in self.acts.values():
+                if act.status is not Status.RUNNING or act.model.operator not in PROGRAM_OPERATORS:
+                    continue
+                durations = self.records.finished_durations(conn, act.actid)
+                if not durations:
+                    continue
+                limit = statistics.fmean(durations)
+                if len(durations) > 1:
+                    limit += SLOW_DEVIATIONS * statistics.stdev(durations)
+                for taskid, tries, start in self.records.running_since(conn, act.actid):
+                    elapsed = (moment - start).total_seconds()
+                    if elapsed <= limit or tries + 1 >= max_failure:
+                        continue
+                    self.records.requeue_copy(conn, taskid, tries + 1)
+                    copied.append(taskid)
+                    self._emit(
+                        "activation",
+                        f"{act.model.tag}: activation {taskid} has run for {elapsed:.1f} s, longer than "
+                        f"{limit:.1f} s (mean + {SLOW_DEVIATIONS} stddev of its activity): a copy will run "
+                        f"(attempt {tries + 2} of {max_failure})",
+                        act.model.tag,
+                        taskid,
+                    )
+        return copied
+
+    def machine_reliability(self) -> dict[int, tuple[int, int]]:
+        """``machineid → (finished attempts, failed attempts)`` in this execution."""
+        with self.store.db.begin() as conn:
+            return self.records.machine_attempts(conn, self.ewkfid)
 
     def abort(self, message: str) -> None:
         """Stop handing out activations: the execution cannot go on."""

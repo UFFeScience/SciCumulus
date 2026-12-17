@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -40,11 +41,19 @@ def store(tmp_path: Path) -> Iterator[ProvenanceStore]:
 class Cluster:
     """A coordinator served in a thread; workers are added as threads."""
 
-    def __init__(self, spec: WorkflowSpec, store: ProvenanceStore, lease: float, token: str | None) -> None:
+    def __init__(
+        self, spec: WorkflowSpec, store: ProvenanceStore, lease: float, token: str | None, **kw: Any
+    ) -> None:
         self.events: list[Event] = []
-        self.coordinator = Coordinator(spec, store, on_event=self.events.append)
+        reliability_interval = kw.pop("reliability_interval", 30.0)
+        self.coordinator = Coordinator(spec, store, on_event=self.events.append, **kw)
         self.coordinator.open()
-        self.service = CoordinatorService(self.coordinator, lease=lease, on_event=self.events.append)
+        self.service = CoordinatorService(
+            self.coordinator,
+            lease=lease,
+            on_event=self.events.append,
+            reliability_interval=reliability_interval,
+        )
         self.ready = threading.Event()
         self.stop = threading.Event()
         self.port = 0
@@ -115,8 +124,8 @@ class Cluster:
 def cluster(store: ProvenanceStore) -> Iterator[Callable[..., Cluster]]:
     made: list[Cluster] = []
 
-    def make(spec: WorkflowSpec, lease: float = 30.0, token: str | None = None) -> Cluster:
-        c = Cluster(spec, store, lease, token)
+    def make(spec: WorkflowSpec, lease: float = 30.0, token: str | None = None, **kw: Any) -> Cluster:
+        c = Cluster(spec, store, lease, token, **kw)
         made.append(c)
         return c
 
@@ -282,9 +291,12 @@ def test_heartbeats_cancel_activations_that_are_not_the_workers(tmp_path: Path, 
     stub.Register(pb.RegisterRequest(name="a", hostname="h", slots=1))
     stub.Register(pb.RegisterRequest(name="b", hostname="h", slots=1))
     (assignment,) = stub.Claim(pb.ClaimRequest(worker_id="a", free_slots=[0], wait_seconds=0)).assignments
-    taskid = assignment.tasks[0].taskid
-    assert list(stub.Heartbeat(pb.HeartbeatRequest(worker_id="a", running=[taskid])).cancel) == []
-    assert list(stub.Heartbeat(pb.HeartbeatRequest(worker_id="b", running=[taskid])).cancel) == [taskid]
+    task = assignment.tasks[0]
+    mine = [pb.AttemptRef(taskid=task.taskid, attempt=task.attempt)]
+    other = [pb.AttemptRef(taskid=task.taskid, attempt=task.attempt + 1)]
+    assert list(stub.Heartbeat(pb.HeartbeatRequest(worker_id="a", running=mine)).cancel) == []
+    assert list(stub.Heartbeat(pb.HeartbeatRequest(worker_id="a", running=other)).cancel) == other
+    assert list(stub.Heartbeat(pb.HeartbeatRequest(worker_id="b", running=mine)).cancel) == mine
 
 
 def test_a_worker_that_leaves_hands_its_activations_back(
@@ -349,15 +361,15 @@ def test_a_worker_stops_activations_it_lost(tmp_path: Path, store: ProvenanceSto
     deadline = time.monotonic() + 10
     while not node.running and time.monotonic() < deadline:
         time.sleep(0.05)
-    (taskid,) = node.running
+    (key,) = node.running
     # the coordinator hands the activation to someone else (as if this worker's lease had expired)
     with c.service.cond:
         c.coordinator.release("w", LOST, "test")
         c.coordinator.claim("other", 0)
     deadline = time.monotonic() + 10
-    while taskid in node.running and time.monotonic() < deadline:
+    while key in node.running and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert taskid not in node.running, "the heartbeat did not stop the activation"
+    assert key not in node.running, "the heartbeat did not stop the activation"
     c.stop.set()
 
 
@@ -378,3 +390,110 @@ def test_an_execution_error_stops_the_workers(tmp_path: Path, store: ProvenanceS
         ("act2", Status.RUNNING),
     ]
     assert not c.worker_errors
+
+
+# -- redundancy and reliability -------------------------------------------------------------------
+def test_redundancy_across_workers(tmp_path: Path, store: ProvenanceStore, cluster: Any) -> None:
+    """Activation 4's first attempt hangs: a copy runs, and the hung attempt is stopped."""
+    command = "if [ %=ID% = 4 ] && [ ! -e hung ]; then touch hung; sleep 60; fi; sleep 0.2; " + DOUBLE
+    spec = workflow(
+        tmp_path / "wf",
+        act("act1", "MAP", command, inp="IAct1", out="OAct1", fields=[("ID", "io"), ("T2", "io")]),
+        dataset="ID;T2\n" + "".join(f"{i};{i}\n" for i in range(1, 7)),
+        execution='execmodel="DYN_FAF" max_failure="2" redundancy="true"',
+    )
+    c = cluster(spec, lease=3.0, redundancy_interval=0.3)
+    c.add_worker("a", slots=2)
+    c.add_worker("b", slots=2)
+    begin = time.monotonic()
+    summary = c.wait()
+    assert time.monotonic() - begin < 20, "the hung attempt was waited for"
+    assert summary.finished and summary.failed_activations == 0
+    outcomes = rows(store, spec, "SELECT attempt, outcome FROM public.eactivation_attempt WHERE taskid = 4")
+    assert sorted(outcomes) == [(1, "duplicate"), (2, "succeeded")]
+    assert sorted(rows(store, spec, "SELECT id, t2 FROM oact1")) == [(float(i), 2.0 * i) for i in range(1, 7)]
+
+
+def reliability_spec(folder: Path) -> WorkflowSpec:
+    return workflow(
+        folder,
+        act("act1", "MAP", SLOW, inp="IAct1", out="OAct1", fields=[("ID", "io"), ("T2", "io")]),
+        dataset="ID;T2\n" + "".join(f"{i};{i}\n" for i in range(1, 9)),
+        execution='execmodel="DYN_FAF" max_failure="3" reliability="0.5"',
+    )
+
+
+def fail(stub: Any, worker: str, times: int) -> None:
+    for _ in range(times):
+        (assignment,) = stub.Claim(
+            pb.ClaimRequest(worker_id=worker, free_slots=[0], wait_seconds=0)
+        ).assignments
+        task = assignment.tasks[0]
+        now = datetime.now(UTC)
+        failed = ActivationResult(
+            task.taskid, task.attempt, succeeded=False, start=now, end=now, error="boom"
+        )
+        assert stub.Complete(pb.CompleteRequest(worker_id=worker, result=result_to_pb(failed))).accepted
+
+
+def test_unreliable_machines_get_no_more_work(tmp_path: Path, store: ProvenanceStore, cluster: Any) -> None:
+    spec = reliability_spec(tmp_path / "wf")
+    c = cluster(spec, reliability_interval=3600)
+    stub, _ = c.stub()
+    stub.Register(pb.RegisterRequest(name="bad", hostname="flaky-host", slots=1))
+    stub.Register(pb.RegisterRequest(name="good", hostname="sound-host", slots=1))
+    fail(stub, "bad", 2)
+    assert c.service.check_reliability()
+    reply = stub.Claim(pb.ClaimRequest(worker_id="bad", free_slots=[0], wait_seconds=0))
+    assert reply.state == pb.ClaimReply.EXCLUDED
+    assert reply.message == (
+        "flaky-host (127.0.0.1) is no longer used: 2 of its 2 attempt(s) failed, so its reliability "
+        "0.00 is below the workflow's 0.5"
+    )
+    with pytest.raises(grpc.RpcError) as info:  # nor do new workers on it
+        stub.Register(pb.RegisterRequest(name="again", hostname="flaky-host", slots=1))
+    assert info.value.code() is grpc.StatusCode.FAILED_PRECONDITION
+    good = stub.Claim(pb.ClaimRequest(worker_id="good", free_slots=[0], wait_seconds=0))
+    assert good.state == pb.ClaimReply.WORK
+    assert c.coordinator.aborted is None
+
+
+def test_no_reliable_machine_left_stops_the_execution(
+    tmp_path: Path, store: ProvenanceStore, cluster: Any
+) -> None:
+    spec = reliability_spec(tmp_path / "wf")
+    c = cluster(spec, reliability_interval=3600)
+    stub, _ = c.stub()
+    stub.Register(pb.RegisterRequest(name="bad", hostname="flaky-host", slots=1))
+    fail(stub, "bad", 1)
+    c.service.check_reliability()
+    reply = stub.Claim(pb.ClaimRequest(worker_id="bad", free_slots=[0], wait_seconds=0))
+    assert reply.state == pb.ClaimReply.DONE
+    summary = c.wait()
+    assert summary.aborted is not None
+    assert "every worker's machine is below the workflow's reliability 0.5" in summary.aborted
+
+
+def test_a_worker_on_an_excluded_machine_finishes_and_exits(
+    tmp_path: Path, store: ProvenanceStore, cluster: Any
+) -> None:
+    spec = reliability_spec(tmp_path / "wf")
+    c = cluster(spec)
+    stub, _ = c.stub()
+    stub.Register(pb.RegisterRequest(name="other", hostname="other-host", slots=1))  # keeps the run going
+    machine = c.coordinator.machine(socket.gethostname(), "127.0.0.1")
+    node = c.add_worker("w", slots=1)
+    deadline = time.monotonic() + 10
+    while not node.running and time.monotonic() < deadline:
+        time.sleep(0.05)
+    with c.service.cond:
+        c.service.excluded[machine] = "excluded by the test"
+    c.workers[0].join(15)
+    assert not c.workers[0].is_alive()
+    (error,) = c.worker_errors
+    assert isinstance(error, WorkerError)
+    assert str(error) == "the coordinator stopped using this worker: excluded by the test"
+    # what it was running when excluded finished and was taken
+    assert rows(
+        store, spec, "SELECT DISTINCT outcome FROM public.eactivation_attempt WHERE worker = 'w'"
+    ) == [("succeeded",)]

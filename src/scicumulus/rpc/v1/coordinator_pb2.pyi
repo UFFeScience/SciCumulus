@@ -47,22 +47,26 @@ class ClaimRequest(_message.Message):
     def __init__(self, worker_id: _Optional[str] = ..., free_slots: _Optional[_Iterable[int]] = ..., wait_seconds: _Optional[float] = ...) -> None: ...
 
 class ClaimReply(_message.Message):
-    __slots__ = ("state", "assignments")
+    __slots__ = ("state", "assignments", "message")
     class State(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
         __slots__ = ()
         STATE_UNSPECIFIED: _ClassVar[ClaimReply.State]
         WORK: _ClassVar[ClaimReply.State]
         WAIT: _ClassVar[ClaimReply.State]
         DONE: _ClassVar[ClaimReply.State]
+        EXCLUDED: _ClassVar[ClaimReply.State]
     STATE_UNSPECIFIED: ClaimReply.State
     WORK: ClaimReply.State
     WAIT: ClaimReply.State
     DONE: ClaimReply.State
+    EXCLUDED: ClaimReply.State
     STATE_FIELD_NUMBER: _ClassVar[int]
     ASSIGNMENTS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
     state: ClaimReply.State
     assignments: _containers.RepeatedCompositeFieldContainer[Assignment]
-    def __init__(self, state: _Optional[_Union[ClaimReply.State, str]] = ..., assignments: _Optional[_Iterable[_Union[Assignment, _Mapping]]] = ...) -> None: ...
+    message: str
+    def __init__(self, state: _Optional[_Union[ClaimReply.State, str]] = ..., assignments: _Optional[_Iterable[_Union[Assignment, _Mapping]]] = ..., message: _Optional[str] = ...) -> None: ...
 
 class Assignment(_message.Message):
     __slots__ = ("slot", "tasks")
@@ -197,21 +201,29 @@ class CompleteReply(_message.Message):
     accepted: bool
     def __init__(self, accepted: _Optional[bool] = ...) -> None: ...
 
+class AttemptRef(_message.Message):
+    __slots__ = ("taskid", "attempt")
+    TASKID_FIELD_NUMBER: _ClassVar[int]
+    ATTEMPT_FIELD_NUMBER: _ClassVar[int]
+    taskid: int
+    attempt: int
+    def __init__(self, taskid: _Optional[int] = ..., attempt: _Optional[int] = ...) -> None: ...
+
 class HeartbeatRequest(_message.Message):
     __slots__ = ("worker_id", "running")
     WORKER_ID_FIELD_NUMBER: _ClassVar[int]
     RUNNING_FIELD_NUMBER: _ClassVar[int]
     worker_id: str
-    running: _containers.RepeatedScalarFieldContainer[int]
-    def __init__(self, worker_id: _Optional[str] = ..., running: _Optional[_Iterable[int]] = ...) -> None: ...
+    running: _containers.RepeatedCompositeFieldContainer[AttemptRef]
+    def __init__(self, worker_id: _Optional[str] = ..., running: _Optional[_Iterable[_Union[AttemptRef, _Mapping]]] = ...) -> None: ...
 
 class HeartbeatReply(_message.Message):
     __slots__ = ("cancel", "done")
     CANCEL_FIELD_NUMBER: _ClassVar[int]
     DONE_FIELD_NUMBER: _ClassVar[int]
-    cancel: _containers.RepeatedScalarFieldContainer[int]
+    cancel: _containers.RepeatedCompositeFieldContainer[AttemptRef]
     done: bool
-    def __init__(self, cancel: _Optional[_Iterable[int]] = ..., done: _Optional[bool] = ...) -> None: ...
+    def __init__(self, cancel: _Optional[_Iterable[_Union[AttemptRef, _Mapping]]] = ..., done: _Optional[bool] = ...) -> None: ...
 
 class LeaveRequest(_message.Message):
     __slots__ = ("worker_id",)

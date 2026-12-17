@@ -53,9 +53,11 @@ message ClaimReply {
     WORK = 1;  // assignments holds activations
     WAIT = 2;  // nothing to run now; ask again
     DONE = 3;  // the execution is over; the worker may exit
+    EXCLUDED = 4;  // this worker's machine is no longer used (reliability); message says why
   }
   State state = 1;
   repeated Assignment assignments = 2;
+  string message = 3;
 }
 
 // Activations for one slot, run one after the other (several only with a STA_* model).
@@ -131,13 +133,19 @@ message CompleteReply {
   bool accepted = 1;  // false: a late result of an attempt that was handed to another worker
 }
 
+// One attempt of an activation: with redundancy, two attempts of one activation can run at once.
+message AttemptRef {
+  int64 taskid = 1;
+  int32 attempt = 2;
+}
+
 message HeartbeatRequest {
   string worker_id = 1;
-  repeated int64 running = 2;  // taskids the worker is running
+  repeated AttemptRef running = 2;  // the attempts the worker is running
 }
 
 message HeartbeatReply {
-  repeated int64 cancel = 1;  // stop these: they are no longer this worker's
+  repeated AttemptRef cancel = 1;  // stop these: they are no longer this worker's
   bool done = 2;
 }
 

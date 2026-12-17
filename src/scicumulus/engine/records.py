@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import Connection, Table, delete, func, insert, null, select, update
+from sqlalchemy import Connection, Table, case, delete, func, insert, null, select, update
 
 from scicumulus.engine.planning import InputTuple, PlannedActivation
 from scicumulus.engine.values import Value
@@ -320,16 +320,21 @@ class ExecutionRecords:
         query = select(att.c.outcome).where(att.c.taskid == taskid, att.c.attempt == attempt)
         return conn.execute(query).scalar()
 
-    def release_attempt(
-        self, conn: Connection, taskid: int, attempt: int, outcome: str, error: str, lost_limit: int
-    ) -> Status:
-        """Close a running attempt whose worker left or was lost; the activation is READY again."""
+    def end_attempt(self, conn: Connection, taskid: int, attempt: int, outcome: str, error: str) -> None:
+        """Close an attempt that sends no result: its worker left or was lost, or a copy won."""
         att = t.eactivation_attempt
         conn.execute(
             update(att)
             .where(att.c.taskid == taskid, att.c.attempt == attempt, att.c.outcome == RUNNING)
             .values(outcome=outcome, endtime=now(), error=error)
         )
+
+    def release_attempt(
+        self, conn: Connection, taskid: int, attempt: int, outcome: str, error: str, lost_limit: int
+    ) -> Status:
+        """Close a running attempt whose worker left or was lost; the activation is READY again."""
+        self.end_attempt(conn, taskid, attempt, outcome, error)
+        att = t.eactivation_attempt
         lost = conn.execute(
             select(func.count()).where(att.c.taskid == taskid, att.c.outcome == LOST)
         ).scalar_one()
@@ -340,6 +345,57 @@ class ExecutionRecords:
             .values(status=status.value, endtime=now() if status.is_final else None)
         )
         return status
+
+    # -- redundancy and reliability --------------------------------------------------------------
+    def finished_durations(self, conn: Connection, actid: int) -> list[float]:
+        """Seconds that the finished activations of an activity ran."""
+        a = t.eactivation
+        rows = conn.execute(
+            select(a.c.starttime, a.c.endtime).where(
+                a.c.actid == actid,
+                a.c.status == Status.FINISHED.value,
+                a.c.starttime.is_not(None),
+                a.c.endtime.is_not(None),
+            )
+        ).all()
+        return [(end - start).total_seconds() for start, end in rows]
+
+    def running_since(self, conn: Connection, actid: int) -> list[tuple[int, int, datetime]]:
+        """``(taskid, failure_tries, starttime)`` of an activity's RUNNING activations."""
+        a = t.eactivation
+        rows = conn.execute(
+            select(a.c.taskid, func.coalesce(a.c.failure_tries, 0), a.c.starttime)
+            .where(a.c.actid == actid, a.c.status == Status.RUNNING.value, a.c.starttime.is_not(None))
+            .order_by(a.c.taskid)
+        ).all()
+        return [(int(taskid), int(tries), start) for taskid, tries, start in rows]
+
+    def requeue_copy(self, conn: Connection, taskid: int, failure_tries: int) -> None:
+        """Make a RUNNING activation READY, so that a copy runs while the first attempt goes on."""
+        a = t.eactivation
+        conn.execute(
+            update(a)
+            .where(a.c.taskid == taskid, a.c.status == Status.RUNNING.value)
+            .values(status=Status.READY.value, failure_tries=failure_tries)
+        )
+
+    def count_failure(self, conn: Connection, taskid: int, failure_tries: int) -> None:
+        conn.execute(
+            update(t.eactivation).where(t.eactivation.c.taskid == taskid).values(failure_tries=failure_tries)
+        )
+
+    def machine_attempts(self, conn: Connection, ewkfid: int) -> dict[int, tuple[int, int]]:
+        """``machineid → (finished attempts, failed attempts)`` in an execution."""
+        a, e, att = t.eactivation, t.eactivity, t.eactivation_attempt
+        failed = func.sum(case((att.c.outcome == FAILED, 1), else_=0))
+        rows = conn.execute(
+            select(att.c.machineid, func.count(), failed)
+            .join(a, a.c.taskid == att.c.taskid)
+            .join(e, e.c.actid == a.c.actid)
+            .where(e.c.wkfid == ewkfid, att.c.outcome.in_([SUCCEEDED, FAILED]), att.c.machineid.is_not(None))
+            .group_by(att.c.machineid)
+        ).all()
+        return {int(m): (int(n), int(f or 0)) for m, n, f in rows}
 
     def activation_status(self, conn: Connection, taskid: int) -> tuple[Status, int]:
         status, tries = conn.execute(

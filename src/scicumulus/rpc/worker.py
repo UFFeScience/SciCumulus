@@ -67,7 +67,7 @@ class Worker:
         self.worker_id = ""
         self.heartbeat = 10.0
         self.lock = threading.Lock()
-        self.running: dict[int, threading.Event] = {}  # taskid → its cancel event
+        self.running: dict[tuple[int, int], threading.Event] = {}  # (taskid, attempt) → its cancel event
         self.stop = threading.Event()
         self.rejoin = threading.Event()
         self.completed = 0
@@ -120,17 +120,21 @@ class Worker:
         try:
             with ThreadPoolExecutor(max_workers=self.slots, thread_name_prefix="slot") as pool:
                 try:
-                    self._loop(pool, free, freed)
+                    excluded = self._loop(pool, free, freed)
                 except BaseException:
                     self._cancel_all()
                     raise
-                finally:
-                    self.stop.set()
+                # leaving the block waits for the running activations (and sends their results)
+            self.stop.set()
         finally:
+            self.stop.set()
             self._leave()
+        if excluded is not None:
+            raise WorkerError(f"the coordinator stopped using this worker: {excluded}")
         return self.completed
 
-    def _loop(self, pool: ThreadPoolExecutor, free: list[int], freed: queue.Queue[int]) -> None:
+    def _loop(self, pool: ThreadPoolExecutor, free: list[int], freed: queue.Queue[int]) -> str | None:
+        """Claim and run activations until the execution is over; returns why, if excluded."""
         while True:
             while not freed.empty():
                 free.append(freed.get_nowait())
@@ -156,13 +160,17 @@ class Worker:
                     continue
                 raise WorkerError(f"claim failed: {_details(e)}") from e
             if reply.state == pb.ClaimReply.DONE:
+                self._cancel_all()  # what still runs is not needed: copies that lost, lost attempts
                 self._emit(f"the execution is over; {self.completed} activation(s) run here")
-                return
+                return None
+            if reply.state == pb.ClaimReply.EXCLUDED:
+                self._emit(f"{reply.message}; finishing the running activation(s)")
+                return str(reply.message)
             for assignment in reply.assignments:
                 tasks = [task_from_pb(t) for t in assignment.tasks]
                 with self.lock:
                     for task in tasks:
-                        self.running[task.taskid] = threading.Event()
+                        self.running[task.taskid, task.attempt] = threading.Event()
                 free.remove(assignment.slot)
                 pool.submit(self._run_batch, assignment.slot, tasks, freed)
 
@@ -170,7 +178,7 @@ class Worker:
         try:
             for task in tasks:
                 with self.lock:
-                    cancel = self.running.get(task.taskid)
+                    cancel = self.running.get((task.taskid, task.attempt))
                 if cancel is None or cancel.is_set():
                     continue
                 try:
@@ -185,7 +193,7 @@ class Worker:
                         error=f"runner error: {traceback.format_exc(limit=3)}",
                     )
                 with self.lock:
-                    self.running.pop(task.taskid, None)
+                    self.running.pop((task.taskid, task.attempt), None)
                 if cancel.is_set():
                     continue  # handed to another worker, or the worker is stopping
                 self._send(result)
@@ -214,7 +222,7 @@ class Worker:
             if self.rejoin.is_set():
                 continue
             with self.lock:
-                running = list(self.running)
+                running = [pb.AttemptRef(taskid=t, attempt=a) for t, a in self.running]
             try:
                 reply = self.stub.Heartbeat(
                     pb.HeartbeatRequest(worker_id=self.worker_id, running=running),
@@ -226,13 +234,12 @@ class Worker:
                     self.rejoin.set()
                 continue  # unreachable for now: the claim loop decides when to give up
             with self.lock:
-                for taskid in reply.cancel:
-                    if taskid in self.running:
-                        self.running[taskid].set()
+                for ref in reply.cancel:
+                    if (ref.taskid, ref.attempt) in self.running:
+                        self.running[ref.taskid, ref.attempt].set()
             if reply.cancel:
-                self._emit(
-                    f"stopped activation(s) {', '.join(map(str, reply.cancel))}: no longer this worker's"
-                )
+                stopped = ", ".join(f"{r.taskid} (attempt {r.attempt})" for r in reply.cancel)
+                self._emit(f"stopped activation(s) {stopped}: no longer this worker's")
 
     # -- leaving ---------------------------------------------------------------------------------
     def _cancel_all(self) -> None:

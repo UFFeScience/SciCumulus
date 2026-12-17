@@ -29,6 +29,7 @@ from scicumulus.runner.task import ActivationResult, ActivationTask
 DEFAULT_PORT = 50051
 DEFAULT_LEASE = 30.0
 MAX_WAIT = 5.0  # the longest a Claim waits for work before answering WAIT
+RELIABILITY_INTERVAL = 30.0  # how often machines are checked against the workflow's reliability
 MESSAGE_LIMIT = 64 * 1024 * 1024
 GRPC_OPTIONS = [
     ("grpc.max_receive_message_length", MESSAGE_LIMIT),
@@ -43,6 +44,7 @@ class WorkerInfo:
     address: str
     slots: int
     last_seen: float
+    machineid: int = 0
     alive: bool = True
     told_done: bool = False
 
@@ -54,6 +56,7 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
         *,
         lease: float = DEFAULT_LEASE,
         on_event: Callable[[Event], None] | None = None,
+        reliability_interval: float = RELIABILITY_INTERVAL,
     ) -> None:
         self.coordinator = coordinator
         self.lease = lease
@@ -62,6 +65,9 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
         self.on_event = on_event
         self.cond = threading.Condition()  # reentrant: handlers may call each other's helpers
         self.workers: dict[str, WorkerInfo] = {}
+        self.reliability_interval = reliability_interval
+        self.last_reliability_check = time.monotonic()
+        self.excluded: dict[int, str] = {}  # machineid → why its workers get no more work
 
     # -- RPCs ------------------------------------------------------------------------------------
     def Register(self, request: pb.RegisterRequest, context: grpc.ServicerContext) -> pb.RegisterReply:
@@ -77,6 +83,9 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                 slots=max(1, request.slots),
                 last_seen=time.monotonic(),
             )
+            info.machineid = self._machine(info)
+            if info.machineid in self.excluded:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, self.excluded[info.machineid])
             self.workers[worker_id] = info
             self._update_capacity()
             self._emit(
@@ -99,6 +108,9 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                 if self.coordinator.done:
                     info.told_done = True
                     return pb.ClaimReply(state=pb.ClaimReply.DONE)
+                if info.machineid in self.excluded:
+                    info.told_done = True
+                    return pb.ClaimReply(state=pb.ClaimReply.EXCLUDED, message=self.excluded[info.machineid])
                 assignments = []
                 for slot in request.free_slots:
                     tasks = self._claim(info, slot)
@@ -127,7 +139,11 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
     def Heartbeat(self, request: pb.HeartbeatRequest, context: grpc.ServicerContext) -> pb.HeartbeatReply:
         with self.cond:
             info = self._alive(request.worker_id, context)
-            cancel = [t for t in request.running if self.coordinator.owner(t) != info.worker_id]
+            cancel = [
+                pb.AttemptRef(taskid=r.taskid, attempt=r.attempt)
+                for r in request.running
+                if self.coordinator.owner(r.taskid, r.attempt) != info.worker_id
+            ]
             done = self.coordinator.done
             info.told_done |= done
             return pb.HeartbeatReply(cancel=cancel, done=done)
@@ -161,6 +177,57 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                 self.cond.notify_all()
         return lost
 
+    def tick(self) -> None:
+        """Periodic work: copies of slow activations (redundancy), unreliable machines."""
+        with self.cond:
+            changed = False
+            try:
+                changed = self.coordinator.tick()
+            except Exception as e:
+                self._fatal(e)
+            if time.monotonic() - self.last_reliability_check >= self.reliability_interval:
+                self.last_reliability_check = time.monotonic()
+                changed |= self.check_reliability()
+            if changed:
+                self.cond.notify_all()
+
+    def check_reliability(self) -> bool:
+        """Stop using machines whose share of finished attempts fell below ``reliability``.
+
+        As in the original: a machine's reliability is (attempts - failed) / attempts, and a
+        machine below the workflow's ``reliability`` gets no more activations (its running ones
+        finish). When no live worker is left on a usable machine the execution stops: it can be
+        resumed once the machines are fixed.
+        """
+        threshold = self.coordinator.spec.execution.reliability
+        if threshold is None:
+            return False
+        try:
+            attempts = self.coordinator.machine_reliability()
+        except Exception as e:
+            self._fatal(e)
+            return True
+        names = {i.machineid: f"{i.hostname} ({i.address})" for i in self.workers.values()}
+        changed = False
+        for machineid, (total, failed) in attempts.items():
+            rate = (total - failed) / total
+            if machineid in self.excluded or rate >= threshold:
+                continue
+            name = names.get(machineid, f"machine {machineid}")
+            self.excluded[machineid] = (
+                f"{name} is no longer used: {failed} of its {total} attempt(s) failed, so its "
+                f"reliability {rate:.2f} is below the workflow's {threshold:g}"
+            )
+            self._emit(self.excluded[machineid])
+            changed = True
+        live = [i for i in self.workers.values() if i.alive]
+        if changed and live and all(i.machineid in self.excluded for i in live):
+            self.coordinator.abort(
+                "the execution stopped: every worker's machine is below the workflow's reliability "
+                f"{threshold:g}; fix the machines (or lower reliability) and start the coordinator again"
+            )
+        return changed
+
     def all_told(self) -> bool:
         """Whether every live worker has heard that the execution is over."""
         with self.cond:
@@ -174,6 +241,13 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
             raise AssertionError("unreachable")  # context.abort raises
         info.last_seen = time.monotonic()
         return info
+
+    def _machine(self, info: WorkerInfo) -> int:
+        try:
+            return self.coordinator.machine(info.hostname, info.address)
+        except Exception as e:
+            self._fatal(e)
+            return 0
 
     def _claim(self, info: WorkerInfo, slot: int) -> list[ActivationTask]:
         try:
@@ -277,6 +351,7 @@ def serve(
             while not coordinator.done and not stop.is_set():
                 service.cond.wait(min(service.heartbeat, 1.0))
                 service.reap()
+                service.tick()
         # let every worker hear that the execution is over before the server goes away
         deadline = time.monotonic() + service.heartbeat + service.max_wait + 1.0
         while not stop.is_set() and not service.all_told() and time.monotonic() < deadline:

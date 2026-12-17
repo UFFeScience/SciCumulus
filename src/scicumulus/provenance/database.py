@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.pool import NullPool
@@ -89,6 +91,46 @@ class Database:
 
     def dispose(self) -> None:
         self.engine.dispose()
+
+    def read_query(
+        self, schema: str, sql: str, timeout: float | None = None
+    ) -> tuple[list[str], list[tuple[Any, ...]]]:
+        """Run SQL that may only read, with unqualified table names resolved in ``schema``.
+
+        Used for MR_QUERY activities (and later for queries typed in the UI). On SQLite the
+        connection attaches only ``public`` and that schema and is ``query_only``; on
+        PostgreSQL the transaction is read-only with ``search_path`` set to the schema.
+        """
+        _check_schema(schema)
+        if self.directory is None:
+            with self.engine.connect() as conn:
+                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                conn.exec_driver_sql(f'SET LOCAL search_path TO "{schema}", public')
+                if timeout is not None:
+                    conn.exec_driver_sql(f"SET LOCAL statement_timeout = {int(timeout * 1000)}")
+                result = conn.exec_driver_sql(sql)
+                rows = [tuple(r) for r in result]
+                columns = list(result.keys())
+                conn.rollback()
+            return columns, rows
+        if not (self.directory / f"{schema}.db").exists():
+            raise DatabaseError(f"workflow schema {schema!r} does not exist in {self.directory}")
+        raw = sqlite3.connect(self.directory / "main.db", timeout=30.0)
+        try:
+            raw.execute(f"ATTACH DATABASE ? AS {CATALOG}", (str(self.directory / f"{CATALOG}.db"),))
+            raw.execute(f'ATTACH DATABASE ? AS "{schema}"', (str(self.directory / f"{schema}.db"),))
+            raw.execute("PRAGMA query_only = ON")
+            if timeout is not None:
+                deadline = time.monotonic() + timeout
+                raw.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
+            try:
+                cursor = raw.execute(sql)
+                rows = cursor.fetchall()
+            except sqlite3.Error as e:
+                raise DatabaseError(f"query failed: {e}") from e
+            return [d[0] for d in cursor.description or []], rows
+        finally:
+            raw.close()
 
 
 def _check_schema(schema: str) -> None:

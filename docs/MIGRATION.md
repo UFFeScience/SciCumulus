@@ -41,16 +41,24 @@ branch removes. Read the original with `git show f507250:<path>` or
 Each change keeps the original meaning where the original worked. A change is *planned*
 until the step that implements it, which adds a test for it.
 
-1. **Every operator retries.** The original retried only Map; Filter, Reduce and SplitMap
-   swallowed extraction errors. Now every failed activation goes back to Ready until
-   `max_failure` attempts.
-2. **Exit codes.** As in the original, a non-zero exit code alone is not a failure: an
-   activation fails when its output cannot be extracted. The new opt-in setting
-   `fail_on_nonzero_exit` also fails it on a non-zero exit code.
-3. **No command rewriting.** The original replaced every `>` in a command with `>>`, which
-   broke users' own redirects. Output still goes to `EResult.txt` and `EErr.txt`.
-4. **Deterministic numbering.** Activations are created and claimed in `ik` order; the
-   original loaded them without `ORDER BY`.
+1. **Every operator fails like Map** *(runner implemented: `scicumulus.runner`; retries come
+   with the scheduler)*. The original's Filter, Reduce and SplitMap caught their extraction
+   errors and finished the activation with no output; now a missing, empty or malformed
+   `ERelation.txt` fails the activation for every operator, and it is retried up to
+   `max_failure` attempts. A Filter whose `ERelation.txt` has only the header still means
+   "filtered out", and a SplitMap may still produce no tuples.
+2. **Exit codes** *(implemented)*. As in the original, a non-zero exit code alone is not a
+   failure: an activation fails when its output cannot be extracted. The new opt-in setting
+   `fail_on_nonzero_exit="true"` on `<executionWorkflow>` also fails it on a non-zero exit code.
+3. **No command rewriting** *(implemented)*. The original appended `> EResult.txt 2> EErr.txt`
+   to the command and then replaced every `>` with `>>`, which broke users' own redirects
+   (and redirected only the last command of `a; b`). Now the whole command's standard output
+   and error go to `EResult.txt` and `EErr.txt`, and the command runs unchanged in
+   `bash -c`, in its own process group so that a timeout or a lost worker can stop all of it.
+4. **Deterministic numbering** *(generation implemented: `scicumulus.engine.planning`)*.
+   Activations are created in `ik` order (REDUCE: in operand order, then `ik`); the
+   original loaded them without `ORDER BY`. Workspaces are `<expdir>/<activity>/<n>/`
+   from 0, as before.
 5. **Defaults for missing attributes** *(implemented: `scicumulus.spec`)*. A missing
    `max_failure` means 1 attempt; a missing `reliability` turns the reliability check off;
    a missing `cores` means one slot per CPU, as before. The original crashed
@@ -74,11 +82,29 @@ until the step that implements it, which adds a test for it.
    `scicumulus convert` writes a repaired file in the same format (comments and the
    `<credentials>`, `<binary>` and `<query>` elements are dropped, and a machine password is
    not kept). DTDs and entities are refused (XXE).
-7. **File names keep their case.** Reduce writes `<RelationName>.hfrag` with the relation's
-   name as written (the original lower-cased it, which works only on case-insensitive disks),
-   and MR_QUERY resolves unqualified table names in the workflow's schema.
-8. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
-   original) and Windows command handling.
+7. **File names keep their case** *(implemented)*. Reduce writes `<RelationName>.hfrag`
+   with the relation's name as written (the original lower-cased it, which works only on
+   case-insensitive disks: `Reduce.jar` opens `IMod1Act1.hfrag`).
+8. **MR_QUERY and SR_QUERY** *(implemented: `scicumulus.engine.query`)*. Unqualified table
+   names refer to the workflow's own relations (example 4 writes `FROM iex4act1`; the
+   original resolved it in `public` and failed). The query runs read-only: the original
+   instead refused any SQL containing `INSERT`, `DROP` or `ALTER`, even in a field name.
+   Result columns are matched to the output fields by name, aliases included; the original
+   parsed the select list as text.
+9. **Values and files** *(implemented)*.
+    - A float field without `decimalplaces` is written in full (`0.5`), and an integral value
+      without decimals (`34`, as before). The original rounded such fields to integers. With
+      `decimalplaces` the rounding is half-even, as in the original.
+    - Datasets are matched to fields by their header names, in any order and case; the
+      original's `COPY … HEADER` skipped the header and matched columns by position.
+    - Header names in `ERelation.txt` match fields in any case (the original required upper
+      case). A field missing from `ERelation.txt` is taken from the input tuple for every
+      operator; the original's Filter and Reduce looked it up in lower case and never found it.
+    - Template folders are copied with their subfolders, and only text files that contain a
+      `%=` tag are rewritten, so binary files in a template are left intact.
+10. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
+    original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
+    clear error when a file is read.
 
 ## Schema changes
 

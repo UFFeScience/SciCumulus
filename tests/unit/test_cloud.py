@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from click.testing import CliRunner
 
+from scicumulus.cli import main
 from scicumulus.cloud import (
     CloudError,
     CloudProvider,
@@ -226,3 +228,30 @@ def test_aws_says_what_is_missing(tmp_path: Path, aws: Any, monkeypatch: pytest.
     monkeypatch.delenv("AWS_DEFAULT_REGION")
     with pytest.raises(CloudError, match="no AWS region"):
         load_provider("aws", {})
+
+
+def test_the_cloud_commands_on_aws(tmp_path: Path, aws: Any) -> None:
+    spec = spec_with(tmp_path)
+    source = str(spec.source)
+    ami = an_ami(aws)
+    runner = CliRunner()
+    base = ["--provider", "aws", "-o", f"image={ami}", "--cluster", "lab"]
+    declined = runner.invoke(
+        main, ["cloud", "up", source, *base, "--vm-type", "t3.micro", "--advertise", "10.0.0.9"], input="n\n"
+    )
+    assert (
+        declined.exit_code == 1
+        and "Start 2 x t3.micro (1 slot(s)) on aws? They cost money" in declined.output
+    )
+    assert instances(aws, "lab") == []
+    up = runner.invoke(
+        main, ["cloud", "up", source, *base, "--vm-type", "t3.micro", "--advertise", "10.0.0.9", "--yes"]
+    )
+    assert up.exit_code == 0, up.output
+    assert "workers wait for a coordinator at 10.0.0.9:50051" in up.output
+    status = runner.invoke(main, ["cloud", "status", source, *base])
+    assert status.exit_code == 0 and status.output.count("scicumulus-lab") == 2
+    down = runner.invoke(main, ["cloud", "down", source, *base])
+    assert down.exit_code == 0 and "cluster lab: 2 machine(s) stopped" in down.output
+    empty = runner.invoke(main, ["cloud", "status", source, *base])
+    assert "cluster lab has no machines" in empty.output

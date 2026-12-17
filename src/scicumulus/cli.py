@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import secrets
 import signal
+import socket
 import sys
 import threading
 from collections.abc import Callable
@@ -11,6 +13,17 @@ from pathlib import Path
 import click
 
 from scicumulus import __version__
+from scicumulus.cloud import (
+    CloudError,
+    CloudProvider,
+    Machine,
+    SizingRequest,
+    VmRequest,
+    WorkerLaunch,
+    load_provider,
+    load_sizer,
+)
+from scicumulus.cloud.base import check_cluster_name
 from scicumulus.engine.coordinator import Coordinator, Event, ExecutionError, RunSummary
 from scicumulus.engine.local import run_local
 from scicumulus.model import Status, WorkflowSpec
@@ -27,12 +40,12 @@ DB_HELP = (
 )
 
 
-def _read(source: Path, strict: bool = False) -> WorkflowSpec:
+def _read(source: Path, strict: bool = False, repairs: bool = True) -> WorkflowSpec:
     try:
         spec = read_spec(source, strict=strict)
     except SpecError as e:
         raise click.ClickException(str(e)) from e
-    for repair in spec.repairs:
+    for repair in spec.repairs if repairs else []:
         click.echo(f"{repair.code}: {repair.message}", err=True)
     return spec
 
@@ -207,6 +220,18 @@ def _stop_on_sigterm() -> None:
         signal.signal(signal.SIGTERM, interrupt)
 
 
+def _warn_without_token(listen: str, token: str | None, on_event: Callable[[Event], None]) -> None:
+    host = listen.rpartition(":")[0]
+    if not token and host not in ("127.0.0.1", "localhost", "[::1]"):
+        on_event(
+            Event(
+                "warning",
+                f"no --token: any client that reaches {listen} can join as a worker; "
+                "set SCICUMULUS_TOKEN on the coordinator and the workers",
+            )
+        )
+
+
 def _finish(spec: WorkflowSpec, summary: RunSummary) -> None:
     _print_summary(spec, summary)
     if summary.aborted is not None:
@@ -291,15 +316,7 @@ def coordinator(
     spec = _read(source)
     store = _store(spec, db)
     on_event = _event_printer(quiet)
-    host = listen.rpartition(":")[0]
-    if not token and host not in ("127.0.0.1", "localhost", "[::1]"):
-        on_event(
-            Event(
-                "warning",
-                f"no --token: any client that reaches {listen} can join as a worker; "
-                "set SCICUMULUS_TOKEN on the coordinator and the workers",
-            )
-        )
+    _warn_without_token(listen, token, on_event)
     _stop_on_sigterm()
     try:
         run = Coordinator(spec, store, exec_tag=exec_tag, restart=restart, on_event=on_event)
@@ -410,3 +427,294 @@ def _text(value: object) -> str:
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value)
+
+
+# -- cloud mode -------------------------------------------------------------------------------------
+@main.group()
+def cloud() -> None:
+    """Cloud mode: the workers run on machines from a provider.
+
+    Built-in providers: static (your machines, over SSH), docker (containers on a Docker engine)
+    and aws (EC2); others plug in as packages. 'cloud run' starts the machines, coordinates the
+    execution on them and stops them. 'up', 'status' and 'down' keep a cluster of persistent
+    workers for 'scicumulus coordinator' runs. As in cluster mode, the workflow and experiment
+    folders must be on storage that every machine sees at the same path.
+    """
+
+
+def _cloud_options(command: Callable[..., None]) -> Callable[..., None]:
+    command = click.option(
+        "--cluster", help="Cluster name (default: the file's cluster_name, else the workflow tag)."
+    )(command)
+    command = click.option(
+        "-o",
+        "--option",
+        "options",
+        multiple=True,
+        metavar="KEY=VALUE",
+        help="A provider option (repeat it); see the README for each provider's.",
+    )(command)
+    command = click.option(
+        "--provider", required=True, help="Where the machines come from: static, docker, aws, or a plugin."
+    )(command)
+    return click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))(command)
+
+
+def _sizing_options(command: Callable[..., None]) -> Callable[..., None]:
+    command = click.option(
+        "--yes", is_flag=True, help="Do not ask before starting machines that cost money."
+    )(command)
+    command = click.option(
+        "--sizer", default="fixed", show_default=True, help="How the machines are chosen (or a plugin)."
+    )(command)
+    command = click.option(
+        "--vm-type", help="Machine type, for the fixed sizer (default: the file's first <vm>)."
+    )(command)
+    command = click.option(
+        "--slots",
+        type=click.IntRange(min=1),
+        help="Slots per worker (default: the cores of its <vm>, else 1).",
+    )(command)
+    return click.option(
+        "--workers", type=click.IntRange(min=1), help="Machines to start, for the fixed sizer (default 2)."
+    )(command)
+
+
+def _provider(name: str, options: tuple[str, ...]) -> CloudProvider:
+    values = {}
+    for option in options:
+        key, sep, value = option.partition("=")
+        if not sep or not key:
+            raise click.BadParameter(f"{option!r} is not KEY=VALUE", param_hint="-o")
+        values[key.strip()] = value
+    try:
+        return load_provider(name, values)
+    except CloudError as e:
+        raise click.ClickException(str(e)) from e
+
+
+def _cluster(spec: WorkflowSpec, cluster: str | None) -> str:
+    name = cluster or (spec.cloud.cluster_name if spec.cloud and spec.cloud.cluster_name else None)
+    try:
+        return check_cluster_name(name or spec.conceptual.tag)
+    except CloudError as e:
+        raise click.ClickException(f"{e}: choose one with --cluster") from e
+
+
+def _plan(
+    spec: WorkflowSpec,
+    provider: CloudProvider,
+    sizer: str,
+    request: SizingRequest,
+    yes: bool,
+) -> list[VmRequest]:
+    try:
+        plan = [r for r in load_sizer(sizer).size(request) if r.count > 0]
+    except CloudError as e:
+        raise click.ClickException(str(e)) from e
+    if not plan:
+        raise click.ClickException(f"the {sizer} sizer chose no machines")
+    described = ", ".join(f"{r.count} x {r.vm_type or provider.name} ({r.slots} slot(s))" for r in plan)
+    if provider.costs_money and not yes:
+        click.confirm(f"Start {described} on {provider.name}? They cost money until stopped.", abort=True)
+    return plan
+
+
+def _address(advertise: str | None, provider: CloudProvider, port: int) -> str:
+    """HOST:PORT the machines reach the coordinator at."""
+    host = advertise or provider.coordinator_host or socket.getfqdn()
+    tail = host.rpartition(":")[2]
+    return host if ":" in host and tail.isdigit() and not host.endswith("]") else f"{host}:{port}"
+
+
+def _print_machines(machines: list[Machine]) -> None:
+    rows = [("name", "state", "type", "address", "id")]
+    rows += [(m.name, m.state, m.vm_type, m.address, m.id) for m in sorted(machines, key=lambda m: m.name)]
+    widths = [max(len(r[i]) for r in rows) for i in range(5)]
+    for row in rows:
+        click.echo("  ".join(v.ljust(w) for v, w in zip(row, widths, strict=True)).rstrip())
+
+
+def _stop_cluster(provider: CloudProvider, cluster: str) -> None:
+    try:
+        stopped = provider.stop(cluster)
+    except CloudError as e:
+        click.echo(f"could not stop the machines of cluster {cluster}: {e}", err=True)
+        click.echo(f"stop them with 'scicumulus cloud down' (cluster {cluster})", err=True)
+        return
+    click.echo(f"cluster {cluster}: {len(stopped)} machine(s) stopped", err=True)
+
+
+@cloud.command("run")
+@_cloud_options
+@_sizing_options
+@click.option("--listen", default=f"0.0.0.0:{DEFAULT_PORT}", show_default=True, help="Coordinator address.")
+@click.option(
+    "--advertise",
+    help="HOST or HOST:PORT at which the machines reach this coordinator (default: the provider's, "
+    "else this machine's name; the port of --listen).",
+)
+@click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
+@click.option(
+    "--exec-tag",
+    envvar="SCICUMULUS_EXEC_TAG",
+    help="Execution tag (default: $SCICUMULUS_EXEC_TAG, else workflow_exectag). Running a tag again "
+    "resumes it.",
+)
+@click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
+@click.option(
+    "--token",
+    envvar="SCICUMULUS_TOKEN",
+    help="Shared secret of the coordinator and the workers (default: $SCICUMULUS_TOKEN, else a new one).",
+)
+@click.option("--keep", is_flag=True, help="Leave the machines running afterwards ('cloud down' stops them).")
+@click.option("-q", "--quiet", is_flag=True, help="Report only the summary and errors.")
+def cloud_run(
+    source: Path,
+    provider: str,
+    options: tuple[str, ...],
+    cluster: str | None,
+    workers: int | None,
+    slots: int | None,
+    vm_type: str | None,
+    sizer: str,
+    yes: bool,
+    listen: str,
+    advertise: str | None,
+    db: str | None,
+    exec_tag: str | None,
+    restart: bool,
+    token: str | None,
+    keep: bool,
+    quiet: bool,
+) -> None:
+    """Start machines, run a workflow on them as the coordinator, then stop them.
+
+    The exit status is that of 'scicumulus run'. Run the same command again to resume an
+    interrupted execution.
+    """
+    spec = _read(source)
+    name = _cluster(spec, cluster)
+    machines = _provider(provider, options)
+    store = _store(spec, db)
+    try:
+        plan = _plan(spec, machines, sizer, SizingRequest(spec, workers, slots, vm_type, store), yes)
+        existing = machines.machines(name)
+    except CloudError as e:
+        store.close()
+        raise click.ClickException(str(e)) from e
+    except BaseException:
+        store.close()
+        raise
+    if existing:
+        store.close()
+        raise click.ClickException(
+            f"cluster {name} already has machines: run 'scicumulus coordinator' for them, or stop "
+            "them with 'scicumulus cloud down'"
+        )
+    on_event = _event_printer(quiet)
+    token = token or secrets.token_urlsafe(24)
+    started = False
+
+    def start(port: int) -> None:
+        nonlocal started
+        launch = WorkerLaunch(spec, name, _address(advertise, machines, port), token)
+        started = True
+        up = machines.start(launch, plan)
+        on_event(
+            Event(
+                "execution",
+                f"cluster {name}: started {len(up)} {provider} machine(s) for {launch.coordinator}",
+            )
+        )
+
+    _stop_on_sigterm()
+    try:
+        run = Coordinator(spec, store, exec_tag=exec_tag, restart=restart, on_event=on_event)
+        run.open()
+        summary = serve(run, listen=listen, token=token, on_event=on_event, on_ready=start)
+    except (ExecutionError, DatabaseError, OSError, CloudError) as e:
+        raise click.ClickException(str(e)) from e
+    except KeyboardInterrupt:
+        click.echo("interrupted: run the same command again to resume this execution", err=True)
+        sys.exit(EXIT_INTERRUPTED)
+    finally:
+        if started and not keep:
+            _stop_cluster(machines, name)
+        store.close()
+    if keep:
+        click.echo(
+            f"cluster {name}: the machines keep running ('scicumulus cloud down' stops them)", err=True
+        )
+    _finish(spec, summary)
+
+
+@cloud.command("up")
+@_cloud_options
+@_sizing_options
+@click.option(
+    "--advertise",
+    help=f"HOST or HOST:PORT at which the machines reach the coordinator (default: the provider's, else "
+    f"this machine's name; port {DEFAULT_PORT}).",
+)
+@click.option("--token", envvar="SCICUMULUS_TOKEN", help="Shared secret (default: $SCICUMULUS_TOKEN).")
+def cloud_up(
+    source: Path,
+    provider: str,
+    options: tuple[str, ...],
+    cluster: str | None,
+    workers: int | None,
+    slots: int | None,
+    vm_type: str | None,
+    sizer: str,
+    yes: bool,
+    advertise: str | None,
+    token: str | None,
+) -> None:
+    """Start machines with persistent workers, for coordinators started later.
+
+    Run 'scicumulus coordinator FILE' where the machines reach it; the workers serve one
+    execution after another until 'scicumulus cloud down'.
+    """
+    spec = _read(source)
+    name = _cluster(spec, cluster)
+    machines = _provider(provider, options)
+    plan = _plan(spec, machines, sizer, SizingRequest(spec, workers, slots, vm_type), yes)
+    launch = WorkerLaunch(spec, name, _address(advertise, machines, DEFAULT_PORT), token)
+    try:
+        if machines.machines(name):
+            raise CloudError(f"cluster {name} already has machines ('scicumulus cloud status')")
+        up = machines.start(launch, plan)
+    except CloudError as e:
+        raise click.ClickException(str(e)) from e
+    _print_machines(up)
+    click.echo(f"cluster {name}: workers wait for a coordinator at {launch.coordinator}", err=True)
+    if not token:
+        click.echo("no --token: start the coordinator without one, on a trusted network", err=True)
+
+
+@cloud.command("status")
+@_cloud_options
+def cloud_status(source: Path, provider: str, options: tuple[str, ...], cluster: str | None) -> None:
+    """List the machines of a cluster."""
+    name = _cluster(_read(source, repairs=False), cluster)
+    try:
+        found = _provider(provider, options).machines(name)
+    except CloudError as e:
+        raise click.ClickException(str(e)) from e
+    if found:
+        _print_machines(found)
+    else:
+        click.echo(f"cluster {name} has no machines", err=True)
+
+
+@cloud.command("down")
+@_cloud_options
+def cloud_down(source: Path, provider: str, options: tuple[str, ...], cluster: str | None) -> None:
+    """Stop the machines of a cluster (a busy worker hands its activations back first)."""
+    name = _cluster(_read(source, repairs=False), cluster)
+    try:
+        stopped = _provider(provider, options).stop(name)
+    except CloudError as e:
+        raise click.ClickException(str(e)) from e
+    click.echo(f"cluster {name}: {len(stopped)} machine(s) stopped", err=True)

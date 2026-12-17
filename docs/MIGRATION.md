@@ -25,11 +25,12 @@ branch removes. Read the original with `git show f507250:<path>` or
 | `Examples/*-example.pdf`, `Documentation/*.pdf` | `docs/original/` | The original operator walkthroughs and the installation, configuration and execution guides. |
 | `workflows/sciphy`, `programs/`, `maven/`, the Java modules | not restored | SciPhy, SCQP and GraspCC are out of scope (see Future work). |
 
-## Mapping of the original modules (*planned*, filled in step by step)
+## Mapping of the original modules (filled in step by step)
 
 | Original | Python |
 |---|---|
-| `SciCumulusSetup` (`chiron.setup`): XML → catalog, relation tables | `scicumulus.spec`, `scicumulus.provenance` (`scicumulus setup`) |
+| `chiron.XMLReader`, `chiron.setup.Reader` | `scicumulus.spec` (reader, validation, writer) and `scicumulus.model` |
+| `SciCumulusSetup` (`chiron.setup`): catalog, relation tables | `scicumulus.provenance` (`scicumulus setup`) |
 | `SciCumulusCore` (`chiron`): `Chiron`, `EBody`, `EHead`, `EListener` | `scicumulus.engine` (scheduler, operators), `scicumulus.runner` (instrument, execute, extract), `scicumulus.rpc` (coordinator and workers over gRPC) |
 | `VSDatabase` `M_DB` / `M_Query`, PL/pgSQL `f_*` | `scicumulus.provenance` (SQLAlchemy Core, SQLite or PostgreSQL) |
 | MPJ ranks, `machines.conf` | a coordinator and pull-based workers with leases and heartbeats |
@@ -37,8 +38,8 @@ branch removes. Read the original with `git show f507250:<path>` or
 
 ## Behaviour that changes on purpose
 
-Each change keeps the original meaning where the original worked. All of them are
-*planned* until the step that implements them, which adds a test for each.
+Each change keeps the original meaning where the original worked. A change is *planned*
+until the step that implements it, which adds a test for it.
 
 1. **Every operator retries.** The original retried only Map; Filter, Reduce and SplitMap
    swallowed extraction errors. Now every failed activation goes back to Ready until
@@ -50,13 +51,29 @@ Each change keeps the original meaning where the original worked. All of them ar
    broke users' own redirects. Output still goes to `EResult.txt` and `EErr.txt`.
 4. **Deterministic numbering.** Activations are created and claimed in `ik` order; the
    original loaded them without `ORDER BY`.
-5. **Defaults for missing attributes.** A missing `max_failure` means 1 attempt; a missing
-   `reliability` turns the reliability check off. The original crashed
-   (`Integer.parseInt("")`), as in examples 1 and 5.
-6. **Legacy XML repairs.** Files in the original format are read unchanged; known faults are
-   repaired and reported: the stray quote after `workflow_dir`, the `|#…#|` placeholders,
-   an unnamed dependent input relation (an NPE in the original), and file names that differ
-   only in letter case (`input.dataset` vs `Input.dataset`).
+5. **Defaults for missing attributes** *(implemented: `scicumulus.spec`)*. A missing
+   `max_failure` means 1 attempt; a missing `reliability` turns the reliability check off;
+   a missing `cores` means one slot per CPU, as before. The original crashed
+   (`Integer.parseInt("")`) on the files of examples 1 and 5.
+6. **Legacy XML repairs** *(implemented: `scicumulus.spec`)*. Files in the original format
+   are read unchanged. Each repair is reported (`scicumulus convert --check` lists them) and
+   is an error with `--strict`:
+
+   | Code | Fault | Repair |
+   |---|---|---|
+   | `stray-quote` | `workflow_dir="…""` (examples 1–5): not well-formed XML | the extra quote is removed |
+   | `placeholder-workflow-dir` | `\|#workflow directory#\|` | the folder of the XML file |
+   | `missing-workflow-dir` | an absolute `workflow_dir` that does not exist on this machine (workflow_1) | the folder of the XML file |
+   | `placeholder-template` | `template="\|#templateDir#\|"` (example 1) | no template |
+   | `placeholder-database` | `<database>` with placeholders | ignored; the database comes from the command line |
+   | `unnamed-dependent-input` | `<relation reltype="Input" dependency="act1"/>` with no name (examples 1–5; the original Setup failed with a `NullPointerException`) | named after the activity's output (`OMod1Act2` → `IMod1Act2`, the convention of workflow_1) and given the fields of the upstream output relation, whose data it receives |
+   | `dependent-input-fields` | a named dependent input relation that declares no fields | the fields of the upstream output relation |
+   | `dataset-name-case` | `filename="input.dataset"` for `Input.dataset` (examples 1 and 5; works only on case-insensitive disks) | the name on disk |
+
+   Also new: a relative `workflow_dir` is resolved against the folder of the XML file, and
+   `scicumulus convert` writes a repaired file in the same format (comments and the
+   `<credentials>`, `<binary>` and `<query>` elements are dropped, and a machine password is
+   not kept). DTDs and entities are refused (XXE).
 7. **File names keep their case.** Reduce writes `<RelationName>.hfrag` with the relation's
    name as written (the original lower-cased it, which works only on case-insensitive disks),
    and MR_QUERY resolves unqualified table names in the workflow's schema.

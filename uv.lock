@@ -978,6 +978,8 @@ dev = [
     { name = "pytest-timeout" },
     { name = "ruff" },
     { name = "types-defusedxml" },
+    { name = "types-grpcio" },
+    { name = "types-protobuf" },
 ]
 
 [package.metadata]
@@ -987,8 +989,8 @@ requires-dist = [
     { name = "click", specifier = ">=8.1" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "docker", marker = "extra == 'docker'", specifier = ">=7.1" },
-    { name = "grpcio", specifier = ">=1.68" },
-    { name = "protobuf", specifier = ">=5.29" },
+    { name = "grpcio", specifier = ">=1.86.1" },
+    { name = "protobuf", specifier = ">=7.35.1" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2" },
     { name = "sqlalchemy", specifier = ">=2.0.36" },
 ]
@@ -996,12 +998,14 @@ provides-extras = ["postgres", "docker", "aws"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "grpcio-tools", specifier = ">=1.68" },
+    { name = "grpcio-tools", specifier = ">=1.86.1" },
     { name = "mypy", specifier = ">=1.13" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "pytest-timeout", specifier = ">=2.3" },
     { name = "ruff", specifier = ">=0.8" },
     { name = "types-defusedxml", specifier = ">=0.7.0.20260504" },
+    { name = "types-grpcio", specifier = ">=1.86.1.20261217" },
+    { name = "types-protobuf", specifier = ">=7.36.2.20261217" },
 ]
 
 [[package]]
@@ -1083,6 +1087,24 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/da/d2/4553c8fa9cdebfe1e84b950cf790a4d2376a97fa016e43f7c65323fa6c7d/types_defusedxml-0.7.0.20260504.tar.gz", hash = "sha256:2ab2828a3f97111ba1c16cee273ad4124a831fc9198c41bf8368ff6ea48ad300", size = 10729, upload-time = "2026-05-04T05:22:50.192Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/bf/2d/8a4b5ba1d732b8bc691f0efbb1c6f77cb5f6f473b2afe181d83d910773c5/types_defusedxml-0.7.0.20260504-py3-none-any.whl", hash = "sha256:a959e3a0a43b93e464bd625d91ec9193a2703ddc10443bdd627792485fae0b10", size = 13467, upload-time = "2026-05-04T05:22:49.319Z" },
+]
+
+[[package]]
+name = "types-grpcio"
+version = "1.86.1.20261217"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e3/99/e09078691f70e52731194ecd4356da0265a59f39cea54ca0688d44d5108a/types_grpcio-1.86.1.20261217.tar.gz", hash = "sha256:7b3a2e1bbaacb8793574d180e0667739c882066101347c181d13ea9524d3f982", size = 16272, upload-time = "2026-12-17T07:52:12.377Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3d/76/43a975ff2115768303591bfde188a457a50b116cb9ec862f517c8b4b0aad/types_grpcio-1.86.1.20261217-py3-none-any.whl", hash = "sha256:b46fe080023aa8af2eff1b92fe652bc29b7e462bc7df98b2433c31d7fa9ae660", size = 16130, upload-time = "2026-12-17T07:52:11.41Z" },
+]
+
+[[package]]
+name = "types-protobuf"
+version = "7.36.2.20261217"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/7d/3a/4d17961782548f432c6f8f9eef28bbf3bd9699514ffa2e4d47a78fb6c574/types_protobuf-7.36.2.20261217.tar.gz", hash = "sha256:efd345096e2e72d18b8424e7b30adeda90a5aca988f7cc935d846d59107f610b", size = 72296, upload-time = "2026-12-17T07:52:01.237Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/0b/2a/c394f307e2418b742698d700e512d6537746f309b913e160b61449495f12/types_protobuf-7.36.2.20261217-py3-none-any.whl", hash = "sha256:850dfd5ebf3053a7ca88f66f491933f932b9f95e92e19c04b6c1413406571302", size = 90760, upload-time = "2026-12-17T07:52:00.215Z" },
 ]
 
 [[package]]

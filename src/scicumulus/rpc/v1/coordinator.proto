@@ -1,0 +1,148 @@
+// The protocol between the SciCumulus coordinator and its workers (cluster and cloud mode).
+//
+// Workers pull work: each one registers, asks for activations for its free slots, runs them
+// and sends back their results. Its heartbeats keep its lease: a worker that misses them for
+// longer than the lease is considered lost, and its activations are handed to other workers.
+// The coordinator never connects to workers, so workers may sit behind NAT.
+//
+// Paths in a Task (workspace, workflow and experiment directories, input files) are the same
+// on every node: the workflow and experiment directories are on storage shared by all nodes.
+syntax = "proto3";
+
+package scicumulus.rpc.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service Coordinator {
+  // Join the execution. The reply gives the worker its id and how often to send heartbeats.
+  rpc Register(RegisterRequest) returns (RegisterReply);
+  // Ask for activations for free slots. Waits up to wait_seconds for work to appear.
+  rpc Claim(ClaimRequest) returns (ClaimReply);
+  // Send the result of one attempt of an activation.
+  rpc Complete(CompleteRequest) returns (CompleteReply);
+  // Renew the worker's lease; the reply lists activations the worker must stop.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
+  // Leave the execution; activations still running are handed to other workers.
+  rpc Leave(LeaveRequest) returns (LeaveReply);
+}
+
+message RegisterRequest {
+  string name = 1;      // a readable name; the coordinator makes it unique
+  string hostname = 2;
+  int32 slots = 3;      // activations the worker runs at the same time
+  string version = 4;   // the worker's SciCumulus version
+}
+
+message RegisterReply {
+  string worker_id = 1;
+  double heartbeat_seconds = 2;
+  double lease_seconds = 3;
+  string workflow = 4;
+  string exec_tag = 5;
+}
+
+message ClaimRequest {
+  string worker_id = 1;
+  repeated int32 free_slots = 2;
+  double wait_seconds = 3;
+}
+
+message ClaimReply {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    WORK = 1;  // assignments holds activations
+    WAIT = 2;  // nothing to run now; ask again
+    DONE = 3;  // the execution is over; the worker may exit
+  }
+  State state = 1;
+  repeated Assignment assignments = 2;
+}
+
+// Activations for one slot, run one after the other (several only with a STA_* model).
+message Assignment {
+  int32 slot = 1;
+  repeated Task tasks = 2;
+}
+
+message Task {
+  int64 taskid = 1;
+  string activity = 2;
+  string operator = 3;          // MAP, SPLIT_MAP, FILTER or REDUCE
+  string workspace = 4;
+  string command = 5;           // as declared: tags are replaced by the worker
+  string workflow_dir = 6;
+  string experiment_dir = 7;
+  int64 input_key = 8;
+  map<string, string> input_values = 9;  // upper-case field name → formatted value
+  repeated OutputField output_fields = 10;
+  optional string template = 11;
+  optional string extractor = 12;
+  repeated FileField files = 13;
+  int32 attempt = 14;
+  bool fail_on_nonzero_exit = 15;
+  optional double timeout_seconds = 16;
+}
+
+message OutputField {
+  string name = 1;
+  string type = 2;  // float, string or file
+}
+
+message FileField {
+  string name = 1;
+  string operation = 2;  // MOVE, MOVE_DELETE, COPY or COPY_DELETE
+  bool instrumented = 3;
+  optional string source = 4;
+}
+
+message Result {
+  int64 taskid = 1;
+  int32 attempt = 2;
+  bool succeeded = 3;
+  google.protobuf.Timestamp start = 4;
+  google.protobuf.Timestamp end = 5;
+  string command_line = 6;
+  optional int32 exit_status = 7;
+  string stdout = 8;
+  string stderr = 9;
+  optional string error = 10;
+  repeated Row tuples = 11;  // values in the order of the task's output_fields
+  repeated ProducedFile files = 12;
+}
+
+message Row {
+  repeated string values = 1;
+}
+
+message ProducedFile {
+  string field = 1;
+  string directory = 2;
+  string name = 3;
+  optional int64 size = 4;
+  optional google.protobuf.Timestamp modified = 5;
+}
+
+message CompleteRequest {
+  string worker_id = 1;
+  Result result = 2;
+}
+
+message CompleteReply {
+  bool accepted = 1;  // false: a late result of an attempt that was handed to another worker
+}
+
+message HeartbeatRequest {
+  string worker_id = 1;
+  repeated int64 running = 2;  // taskids the worker is running
+}
+
+message HeartbeatReply {
+  repeated int64 cancel = 1;  // stop these: they are no longer this worker's
+  bool done = 2;
+}
+
+message LeaveRequest {
+  string worker_id = 1;
+}
+
+message LeaveReply {}

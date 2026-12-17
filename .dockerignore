@@ -1,0 +1,7 @@
+# only what the image is built from
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src/
+**/__pycache__

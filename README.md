@@ -5,8 +5,8 @@ Reduce, Filter, MRQuery), generates their activations from relations of tuples, 
 them in parallel and records their provenance in a relational database.
 
 This branch reimplements SciCumulus in Python. **It is work in progress**: local mode
-and cluster mode (a coordinator and workers over gRPC) work, with provenance in SQLite or
-PostgreSQL; the Docker images and cloud mode do not exist yet. See [Status](#status).
+and cluster mode (a coordinator and workers over gRPC, also as Docker Compose) work, with
+provenance in SQLite or PostgreSQL; cloud mode does not exist yet. See [Status](#status).
 
 - The original Java code is commit `f507250`.
 - What changes, and why: [docs/MIGRATION.md](docs/MIGRATION.md).
@@ -33,7 +33,7 @@ they are; `scicumulus convert` writes a cleaned copy and lists what it repaired.
 |---|---|
 | `scicumulus run FILE` | Run a workflow on this machine, or resume it (`--cores`, `--exec-tag`, `--restart`, `--db`). |
 | `scicumulus coordinator FILE` | Run a workflow on workers on other machines, or resume it (`--listen`, `--lease`, `--token`, `--exec-tag`, `--restart`, `--db`). |
-| `scicumulus worker HOST:PORT` | Run activations for a coordinator until its execution is over (`--slots`, `--name`, `--token`). |
+| `scicumulus worker HOST:PORT` | Run activations for a coordinator until its execution is over (`--slots`, `--name`, `--token`), or one execution after another (`--persistent`). |
 | `scicumulus query FILE SQL` | Read-only SQL over the workflow's relations and the provenance catalog (`public.*`). |
 | `scicumulus convert FILE` | Check a legacy file and write a repaired copy (`--check`, `--strict`, `-o`). |
 | `scicumulus setup FILE` | Register a workflow in a provenance store in advance, or remove it (`--delete`). |
@@ -66,6 +66,63 @@ uv run scicumulus worker coordinator-host:50051 --slots 4
   (or `SCICUMULUS_DB`), with the password in `PGPASSWORD` rather than in the URL, which other
   users can see in the process list. Only the coordinator connects to the database. The same
   `--db` works with `run`, `query` and `setup`.
+- `scicumulus worker --persistent` keeps running: after an execution, or when the coordinator
+  goes away, it waits for the next coordinator at the same address. Stopped while it waits
+  (Ctrl-C, SIGTERM), it exits with status 0.
+
+## Docker
+
+One image holds SciCumulus and a Java runtime for the examples' programs. With Docker and
+Docker Compose, from the repository root, build it:
+
+```bash
+docker compose build
+```
+
+and run `examples/example_1` on a cluster of PostgreSQL, a coordinator and two workers, each
+in its own container:
+
+```bash
+docker compose up --exit-code-from coordinator
+```
+
+The command ends when the execution does, with the coordinator's exit status. The workers are
+persistent, so the coordinator is the container that ends the run. The folder in
+`SCICUMULUS_WORKDIR` (default `./examples`) is mounted at `/work` in every container, which
+gives the workers the shared storage that cluster mode needs; outputs land in it. Settings
+come from the environment or a `.env` file:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SCICUMULUS_WORKDIR` | `./examples` | Folder shared by every container at `/work` |
+| `SCICUMULUS_WORKFLOW` | `example_1` | Workflow folder in it, with a `SciCumulus.xml` |
+| `SCICUMULUS_EXEC_TAG` | the file's | Execution tag: running a tag again resumes it, a new one starts over |
+| `SCICUMULUS_WORKERS`, `SCICUMULUS_SLOTS` | 2, 2 | Worker containers, and activations each runs at once |
+| `SCICUMULUS_UID`, `SCICUMULUS_GID` | 1000 | User that writes in the shared folder (on Linux, set them to `id -u`, `id -g`) |
+| `SCICUMULUS_TOKEN` | none | Shared secret between the coordinator and the workers |
+| `SCICUMULUS_DB_PASSWORD` | `scicumulus` | Password of the PostgreSQL user |
+
+The provenance stays in the `provenance` volume between runs. Query it, then remove the
+containers and the volume:
+
+```bash
+docker compose run --rm coordinator query /work/example_1/SciCumulus.xml "SELECT id, t2 FROM omod1act2"
+```
+
+```bash
+docker compose down -v
+```
+
+The image also runs a workflow on its own, in local mode:
+
+```bash
+docker run --rm -v "$PWD/examples:/work" scicumulus run /work/example_1/SciCumulus.xml
+```
+
+No port is published: workers on other machines can join only once you publish the
+coordinator's port 50051 (set `SCICUMULUS_TOKEN` then, and keep it on a trusted network).
+For programs other than Java, build an image `FROM scicumulus` that adds them; `docker
+build --build-arg JAVA=false` leaves Java out.
 
 ## Development
 
@@ -79,6 +136,9 @@ uv run ruff check . && uv run mypy
 
 Tests marked `java` run the examples' jar files and are skipped when no Java runtime is
 found (`JAVA_HOME`, Homebrew's `openjdk`, or `java` on the `PATH`).
+
+Tests marked `docker` build the image and run `docker-compose.yml` with two worker containers
+(about 20 s once the image is built); they are skipped when Docker is not running.
 
 Tests marked `postgres` run the provenance store, the engine, cluster mode and every example
 on PostgreSQL 17, which [testcontainers](https://testcontainers.com/) starts in Docker; they
@@ -95,8 +155,8 @@ are skipped when Docker is not running. Leave them out with `uv run pytest -m "n
 | Local mode: DYN_FAF, STA_FAF, `max_failure` retries, `user_interaction`, resume | done |
 | Examples 1–5 and `workflow_1` end to end, with integration tests | done |
 | DYN_FTF / STA_FTF pipelining (MAP into MAP) | done, in local and cluster mode |
-| Cluster mode: gRPC coordinator and pull-based workers, leases, heartbeats, lost and stopped workers | done; tested with one coordinator and two worker processes on one machine, not yet across machines |
-| Docker images and Docker Compose | not yet |
+| Cluster mode: gRPC coordinator and pull-based workers, leases, heartbeats, lost and stopped workers | done; tested with worker processes, and with worker containers (separate hosts on a Compose network), all on one machine; not yet across physical machines |
+| Docker image and Docker Compose (PostgreSQL, coordinator, workers) | done, tested end to end |
 | TLS between coordinator and workers | not yet (shared token only) |
 | PostgreSQL store | done: the store, engine, cluster and example tests also run on PostgreSQL 17 (testcontainers) |
 | Redundancy (`redundancy`: copies of slow activations) | done, in local and cluster mode |

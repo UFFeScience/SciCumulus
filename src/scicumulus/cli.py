@@ -129,7 +129,12 @@ EXIT_INTERRUPTED = 130
     type=click.IntRange(min=1),
     help="Activations to run at the same time (default: cores of <constraint>, else one per CPU).",
 )
-@click.option("--exec-tag", help="Execution tag (default: workflow_exectag). Running a tag again resumes it.")
+@click.option(
+    "--exec-tag",
+    envvar="SCICUMULUS_EXEC_TAG",
+    help="Execution tag (default: $SCICUMULUS_EXEC_TAG, else workflow_exectag). Running a tag again "
+    "resumes it.",
+)
 @click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
 @click.option("-v", "--verbose", is_flag=True, help="Report every activation.")
 @click.option("-q", "--quiet", is_flag=True, help="Report only the summary and errors.")
@@ -247,7 +252,12 @@ def _print_summary(spec: WorkflowSpec, summary: RunSummary) -> None:
     help="Address and port to serve workers on (port 0: any free port, reported on start).",
 )
 @click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
-@click.option("--exec-tag", help="Execution tag (default: workflow_exectag). Running a tag again resumes it.")
+@click.option(
+    "--exec-tag",
+    envvar="SCICUMULUS_EXEC_TAG",
+    help="Execution tag (default: $SCICUMULUS_EXEC_TAG, else workflow_exectag). Running a tag again "
+    "resumes it.",
+)
 @click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
 @click.option(
     "--lease",

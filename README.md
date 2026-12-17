@@ -55,7 +55,10 @@ uv run scicumulus worker coordinator-host:50051 --slots 4
   same path (NFS, for example), as in the original.
 - A worker that stops calling the coordinator for `--lease` seconds (30 by default) is taken
   as lost: its activations go to other workers, and this does not count as a failure. A
-  worker stopped with Ctrl-C or SIGTERM hands its activations back at once.
+  worker stopped with Ctrl-C or SIGTERM hands its activations back at once. If a worker is
+  killed outright (SIGKILL, a crash), the commands it started are killed too.
+- A restarted coordinator resumes the execution, and the workers that kept running join it
+  again.
 - `--token` (or `SCICUMULUS_TOKEN`) makes workers present a shared secret. The connection is
   not encrypted (no TLS yet), so keep the coordinator on a trusted network.
 - The coordinator exits when the execution is over, with the exit status of `scicumulus run`.
@@ -87,6 +90,8 @@ found (`JAVA_HOME`, Homebrew's `openjdk`, or `java` on the `PATH`).
 | Docker images and Docker Compose | not yet |
 | TLS between coordinator and workers | not yet (shared token only) |
 | PostgreSQL store | not yet tested (the code targets it; tests come with testcontainers) |
-| Redundancy and reliability (`redundancy`, `reliability`) | not yet: read, stored, not acted on |
+| Redundancy (`redundancy`: copies of slow activations) | done, in local and cluster mode |
+| Reliability (`reliability`: machines with too many failures get no more work) | done in cluster mode; not applied in local mode, which has one machine |
+| Fault tests: retries, killed workers and runs, a restarted coordinator | done, with real processes on one machine |
 | Cloud mode (provider interface) | not yet |
 | Web interface | not yet |

@@ -36,6 +36,7 @@ branch removes. Read the original with `git show f507250:<path>` or
 | `CActivation.generateActivations` per operator | `scicumulus.engine.planning`; MR_QUERY/SR_QUERY in `scicumulus.engine.query` |
 | `EActivation` instrument / execute / extract | `scicumulus.runner` |
 | `EListener` and MPI messages between ranks | `scicumulus.rpc`: the protocol (`rpc/v1/coordinator.proto`), the coordinator's server (`rpc.server`) and the worker (`rpc.worker`); `scicumulus coordinator`, `scicumulus worker` |
+| `EProvenance.evaluateRunningActivations` (redundancy), `EMachine.computeReliability` / `EHead.isReliable` | `Coordinator.copy_slow_activations`; `CoordinatorService.check_reliability` |
 | `VSDatabase` `M_DB` / `M_Query`, PL/pgSQL `f_*` | `scicumulus.provenance` (SQLAlchemy Core, SQLite or PostgreSQL) |
 | MPJ ranks, `machines.conf` | a coordinator and pull-based workers with leases and heartbeats |
 | `SciCumulusStarter` (AWS, s3fs, GraspCC) | `scicumulus.cloud` (`CloudProvider`, `VmSizer` interfaces) |
@@ -156,7 +157,33 @@ until the step that implements it, which adds a test for it.
       sees), and `eactivation_attempt.worker` names the worker that ran each attempt.
     - An optional shared token (`--token`, `SCICUMULUS_TOKEN`) is checked on every call. There
       is no TLS yet.
-12. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
+12. **Redundancy, reliability and killed processes** *(implemented: `scicumulus.engine.coordinator`,
+    `scicumulus.rpc.server`, `scicumulus.runner.guard`)*.
+    - `redundancy="true"` works as in the original: every 15 s, an activation that has been
+      RUNNING longer than mean + 2.33 × stddev of the run times of its activity's finished
+      activations counts one failure and is handed out again, while the first attempt goes on.
+      The first attempt to finish wins; the others are stopped and recorded as `duplicate`.
+      With one finished activation the limit is its run time (the original's `stddev` was NULL,
+      read as 0). Unlike the original, which marked it FINISHED_WITH_ERROR while it still ran
+      (so its activity could finish without its output), an activation with no attempts left
+      gets no copy and goes on running. A failed attempt does not requeue an activation while
+      another attempt of it still runs.
+    - `reliability` works as in the original in cluster mode: a machine's reliability is
+      (attempts that finished − attempts that failed) / attempts that finished, in this
+      execution, checked every 30 s; a machine below the workflow's `reliability` gets no more
+      activations (those it is running finish), and its workers exit with an error. The
+      original counted per JVM, and each of its threads stopped taking work at its own next
+      check; here it is per machine (host name and address), so a restarted worker on that
+      machine is refused too. When no
+      live worker is left on a usable machine the execution stops (resumable) instead of
+      waiting forever, as the original did. A missing `reliability` attribute turns the check
+      off. Local mode does not apply it: there is no other machine to hand the work to.
+    - When a worker or `scicumulus run` is killed outright (SIGKILL, a crash), the commands it
+      started are killed too: a guard process, one per worker or run, holds a pipe to it and
+      kills the commands' process groups when the pipe closes. Without it they went on
+      running and writing into workspaces that a retry was using. (In the original, the
+      commands of a dead JVM also went on running.)
+13. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
     original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
     clear error when a file is read.
 
@@ -180,7 +207,7 @@ What changed, and why:
 | Single-column primary keys (`actid`, `relid`, `opid`, `taskid`, `fileid`) instead of `(wkfid, actid)` and similar. | The original also had unique indexes on those columns, so nothing that was unique stops being unique. `ekeyspace` refers to `eactivation` by `taskid`. |
 | `text` instead of `varchar(n)` for names, paths, command lines and the `string`/`file` fields of relations. | `eactivation.workspace varchar(150)`, `cfield.fname varchar(20)` and `varchar(250)` file paths failed on long paths and names. |
 | `eworkflow` has a unique `(tag, tagexec)`. | An execution tag identifies the run that `scicumulus run` resumes. |
-| **New table** `eactivation_attempt(taskid, attempt, machineid, worker, slot, starttime, endtime, exitstatus, outcome, error)`; `outcome` is `running`, `succeeded`, `failed`, `interrupted`, `lost` or `duplicate`. | One row per attempt. `eactivation` keeps only the last one, which hides retries. |
+| **New table** `eactivation_attempt(taskid, attempt, machineid, worker, slot, starttime, endtime, exitstatus, outcome, error)`; `outcome` is `running`, `succeeded`, `failed`, `interrupted` (the worker or run stopped), `lost` (the worker stopped answering) or `duplicate` (another attempt of the activation finished first). | One row per attempt. `eactivation` keeps only the last one, which hides retries and copies. |
 | `ekeyspace`: the `OUTPUT` row of an activation is written when it finishes with tuples (`iik`..`fik` are their `ok` values); the original wrote it with empty keys at generation and filled it in later. For REDUCE, the `INPUT` row's `iik` and `fik` are the smallest and largest `ik` of the group, whose tuples are those with the operand values of `iik`. | One write per activation, in the transaction that stores its tuples. A REDUCE group is not a contiguous key range, which the original's key ranges assumed. |
 | No `CLUSTER ON`. | PostgreSQL maintenance with no effect on results. |
 

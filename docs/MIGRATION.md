@@ -31,7 +31,11 @@ branch removes. Read the original with `git show f507250:<path>` or
 |---|---|
 | `chiron.XMLReader`, `chiron.setup.Reader` | `scicumulus.spec` (reader, validation, writer) and `scicumulus.model` |
 | `SciCumulusSetup` (`chiron.setup`): catalog, relation tables; `setup -i` / `-d` | `scicumulus.provenance.ProvenanceStore.register_workflow` / `delete_workflow`; `scicumulus setup [--delete]` |
-| `SciCumulusCore` (`chiron`): `Chiron`, `EBody`, `EHead`, `EListener` | `scicumulus.engine` (scheduler, operators), `scicumulus.runner` (instrument, execute, extract), `scicumulus.rpc` (coordinator and workers over gRPC) |
+| `SciCumulusCore` (`chiron`): `EWorkflow.iterateExecution`, `EProvenance` (claims, failures, resume) | `scicumulus.engine.coordinator` (states, claims, results) and `scicumulus.engine.records` (the SQL) |
+| `Chiron`, `EBody`, `EHead` (threads per core) on one machine | `scicumulus.engine.local.run_local`; `scicumulus run` |
+| `CActivation.generateActivations` per operator | `scicumulus.engine.planning`; MR_QUERY/SR_QUERY in `scicumulus.engine.query` |
+| `EActivation` instrument / execute / extract | `scicumulus.runner` |
+| `EListener` and MPI messages between ranks | `scicumulus.rpc` (coordinator and workers over gRPC; step 7) |
 | `VSDatabase` `M_DB` / `M_Query`, PL/pgSQL `f_*` | `scicumulus.provenance` (SQLAlchemy Core, SQLite or PostgreSQL) |
 | MPJ ranks, `machines.conf` | a coordinator and pull-based workers with leases and heartbeats |
 | `SciCumulusStarter` (AWS, s3fs, GraspCC) | `scicumulus.cloud` (`CloudProvider`, `VmSizer` interfaces) |
@@ -41,8 +45,8 @@ branch removes. Read the original with `git show f507250:<path>` or
 Each change keeps the original meaning where the original worked. A change is *planned*
 until the step that implements it, which adds a test for it.
 
-1. **Every operator fails like Map** *(runner implemented: `scicumulus.runner`; retries come
-   with the scheduler)*. The original's Filter, Reduce and SplitMap caught their extraction
+1. **Every operator fails like Map** *(implemented: `scicumulus.runner`,
+   `scicumulus.engine.coordinator`)*. The original's Filter, Reduce and SplitMap caught their extraction
    errors and finished the activation with no output; now a missing, empty or malformed
    `ERelation.txt` fails the activation for every operator, and it is retried up to
    `max_failure` attempts. A Filter whose `ERelation.txt` has only the header still means
@@ -55,10 +59,11 @@ until the step that implements it, which adds a test for it.
    (and redirected only the last command of `a; b`). Now the whole command's standard output
    and error go to `EResult.txt` and `EErr.txt`, and the command runs unchanged in
    `bash -c`, in its own process group so that a timeout or a lost worker can stop all of it.
-4. **Deterministic numbering** *(generation implemented: `scicumulus.engine.planning`)*.
-   Activations are created in `ik` order (REDUCE: in operand order, then `ik`); the
-   original loaded them without `ORDER BY`. Workspaces are `<expdir>/<activity>/<n>/`
-   from 0, as before.
+4. **Deterministic numbering** *(implemented: `scicumulus.engine.planning`)*.
+   Activations are created in `ik` order (REDUCE: in operand order, then `ik`) and claimed
+   in `taskid` order; the original loaded them without `ORDER BY`. Workspaces are
+   `<expdir>/<activity>/<n>/` from 0, as before, so a new execution of the same workflow
+   reuses them. `ok` follows the order in which activations finish, as before.
 5. **Defaults for missing attributes** *(implemented: `scicumulus.spec`)*. A missing
    `max_failure` means 1 attempt; a missing `reliability` turns the reliability check off;
    a missing `cores` means one slot per CPU, as before. The original crashed
@@ -102,7 +107,35 @@ until the step that implements it, which adds a test for it.
       operator; the original's Filter and Reduce looked it up in lower case and never found it.
     - Template folders are copied with their subfolders, and only text files that contain a
       `%=` tag are rewritten, so binary files in a template are left intact.
-10. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
+10. **Executions and failures** *(implemented: `scicumulus.engine.coordinator`, `scicumulus run`)*.
+    - As in the original, `max_failure` is the number of attempts (1 when missing): a failed
+      activation goes back to READY until it has failed that many times, then it is
+      FINISHED_WITH_ERROR, and its activity still finishes, with the tuples that were
+      produced. `failure_tries` keeps the number of failed attempts of an activation that
+      finished in the end (the original reset it to 0), and every attempt has a row in
+      `eactivation_attempt`.
+    - With `user_interaction="true"` a failed activation stops the execution when its activity
+      has nothing left to run, as in the original (which exited the JVM). The activity stays
+      RUNNING and the activities after it BLOCKED.
+    - Running the same workflow with the same execution tag resumes it, as in the original:
+      RUNNING activations run again (their attempt is recorded as `interrupted`, not as a
+      failure). New: failed activations of an activity that has not finished also get
+      `max_failure` new attempts, so a run stopped by `user_interaction` can go on once the
+      cause is fixed (the original stopped again at the same place).
+    - Loading an activity's input and generating its activations happen in one transaction,
+      and so do storing an activation's output tuples and its new status, so a crash at any
+      point leaves a store that can be resumed. The original wrote these in separate steps.
+    - `scicumulus run --exec-tag TAG` starts or resumes another execution; `--restart`
+      deletes the execution with that tag first. The exit status is 0 when every activation
+      finished, 3 when some failed `max_failure` times, 1 when the execution stopped and 130
+      when interrupted (Ctrl-C stops the running commands; running again resumes).
+    - STA_FAF hands each free slot `activations / (workers × cores)` activations at once, as
+      the original handed them to each MPI rank; DYN_FAF hands out one at a time.
+    - DYN_FTF and STA_FTF (pipelining MAP into MAP) run as DYN_FAF and STA_FAF for now, with a
+      warning (planned: step 10).
+    - A dataset must have exactly the columns of its relation's fields, in any order: the
+      original's `COPY` also refused extra columns, but matched them by position.
+11. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
     original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
     clear error when a file is read.
 
@@ -126,7 +159,8 @@ What changed, and why:
 | Single-column primary keys (`actid`, `relid`, `opid`, `taskid`, `fileid`) instead of `(wkfid, actid)` and similar. | The original also had unique indexes on those columns, so nothing that was unique stops being unique. `ekeyspace` refers to `eactivation` by `taskid`. |
 | `text` instead of `varchar(n)` for names, paths, command lines and the `string`/`file` fields of relations. | `eactivation.workspace varchar(150)`, `cfield.fname varchar(20)` and `varchar(250)` file paths failed on long paths and names. |
 | `eworkflow` has a unique `(tag, tagexec)`. | An execution tag identifies the run that `scicumulus run` resumes. |
-| **New table** `eactivation_attempt(taskid, attempt, machineid, worker, slot, starttime, endtime, exitstatus, outcome, error)`. | One row per attempt. `eactivation` keeps only the last one, which hides retries. |
+| **New table** `eactivation_attempt(taskid, attempt, machineid, worker, slot, starttime, endtime, exitstatus, outcome, error)`; `outcome` is `running`, `succeeded`, `failed`, `interrupted` or `duplicate`. | One row per attempt. `eactivation` keeps only the last one, which hides retries. |
+| `ekeyspace`: the `OUTPUT` row of an activation is written when it finishes with tuples (`iik`..`fik` are their `ok` values); the original wrote it with empty keys at generation and filled it in later. For REDUCE, the `INPUT` row's `iik` and `fik` are the smallest and largest `ik` of the group, whose tuples are those with the operand values of `iik`. | One write per activation, in the transaction that stores its tuples. A REDUCE group is not a contiguous key range, which the original's key ranges assumed. |
 | No `CLUSTER ON`. | PostgreSQL maintenance with no effect on results. |
 
 **SQLite layout (local mode).** A store folder, by default `.scicumulus/` in the

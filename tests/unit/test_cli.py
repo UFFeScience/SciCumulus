@@ -52,3 +52,61 @@ def test_setup_registers_reuses_and_deletes(tmp_path: Path) -> None:
     assert "already registered" in runner.invoke(main, ["setup", "--db", db, source]).stdout
     assert "deleted example_3" in runner.invoke(main, ["setup", "--db", db, "--delete", source]).stdout
     assert "not registered" in runner.invoke(main, ["setup", "--db", db, "--delete", source]).stdout
+
+
+def test_run_prints_a_summary_and_query_reads_the_output(tmp_path: Path) -> None:
+    from tests.unit.test_scheduler import chain
+
+    spec = chain(tmp_path / "wf")
+    source = str(spec.source)
+    result = CliRunner().invoke(main, ["run", source, "-v"])
+    assert result.exit_code == 0, result.output
+    assert "act1 (MAP): 3 input tuple(s), 3 activation(s)" in result.stderr
+    assert "act1: activation 1 in " in result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith("wf: execution wf-1 (id 1) finished in ")
+    assert lines[1].split() == [
+        "activity",
+        "operator",
+        "status",
+        "activations",
+        "finished",
+        "failed",
+        "output",
+    ]
+    assert lines[2].split() == ["act1", "MAP", "FINISHED", "3", "3", "0", "3", "tuple(s)", "in", "OAct1"]
+    assert lines[-1] == f"provenance: {spec.expdir / '.scicumulus'}"
+    result = CliRunner().invoke(main, ["query", source, "SELECT id, t2 FROM oact2 ORDER BY id"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout == "id;t2\n1;40\n2;80\n3;120\n"
+    # running again resumes the finished execution and does nothing
+    result = CliRunner().invoke(main, ["run", source, "-q"])
+    assert result.exit_code == 0 and result.stderr == ""
+
+
+def test_run_exit_status_when_activations_fail(tmp_path: Path) -> None:
+    from tests.unit.test_scheduler import chain
+
+    spec = chain(tmp_path / "wf", second="exit 1")
+    result = CliRunner().invoke(main, ["run", str(spec.source), "-q"])
+    assert result.exit_code == 3
+    assert "act2      MAP       FINISHED  3            0         3       0 tuple(s) in OAct2" in result.stdout
+
+
+def test_run_reports_execution_errors(tmp_path: Path) -> None:
+    from tests.unit.test_scheduler import chain
+
+    spec = chain(tmp_path / "wf")
+    (spec.expdir / "input.dataset").write_text("ID;T1;T2\n1;1;x\n")
+    result = CliRunner().invoke(main, ["run", str(spec.source)])
+    assert result.exit_code == 1
+    assert "line 2: field T2 is a float, but the value is 'x'" in result.stderr
+
+
+def test_query_is_read_only(tmp_path: Path) -> None:
+    from tests.unit.test_scheduler import chain
+
+    spec = chain(tmp_path / "wf")
+    CliRunner().invoke(main, ["run", str(spec.source), "-q"])
+    result = CliRunner().invoke(main, ["query", str(spec.source), "DELETE FROM oact2"])
+    assert result.exit_code == 1 and "readonly" in result.stderr

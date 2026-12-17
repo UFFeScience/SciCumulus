@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import click
 
 from scicumulus import __version__
-from scicumulus.model import WorkflowSpec
+from scicumulus.engine.coordinator import Event, ExecutionError, RunSummary
+from scicumulus.engine.local import run_local
+from scicumulus.model import Status, WorkflowSpec
 from scicumulus.provenance import DatabaseError, ProvenanceStore, default_store_dir, open_store
+from scicumulus.runner import ActivationResult, ActivationTask
 from scicumulus.spec import SpecError, read_spec, write_spec
 
 DB_HELP = (
@@ -104,3 +108,134 @@ def setup(source: Path, db: str | None, delete: bool) -> None:
         click.echo(f"{registration.tag} was registered; updated {', '.join(registration.updated)}")
     else:
         click.echo(f"{registration.tag} is already registered in {store.location}")
+
+
+# exit statuses of 'scicumulus run'
+EXIT_FAILED_ACTIVATIONS = 3
+EXIT_INTERRUPTED = 130
+
+
+@main.command()
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--db", help=DB_HELP)
+@click.option(
+    "--cores",
+    type=click.IntRange(min=1),
+    help="Activations to run at the same time (default: cores of <constraint>, else one per CPU).",
+)
+@click.option("--exec-tag", help="Execution tag (default: workflow_exectag). Running a tag again resumes it.")
+@click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
+@click.option("-v", "--verbose", is_flag=True, help="Report every activation.")
+@click.option("-q", "--quiet", is_flag=True, help="Report only the summary and errors.")
+def run(
+    source: Path,
+    db: str | None,
+    cores: int | None,
+    exec_tag: str | None,
+    restart: bool,
+    verbose: bool,
+    quiet: bool,
+) -> None:
+    """Run a workflow on this machine (local mode), or resume it.
+
+    Exit status: 0 when every activation finished, 3 when the workflow finished but some
+    activations failed max_failure times, 1 when the execution stopped, 130 when interrupted.
+    """
+    spec = _read(source)
+    store = _store(spec, db)
+
+    def on_event(event: Event) -> None:
+        if event.kind == "warning" or not quiet:
+            click.echo(
+                f"{event.kind}: {event.message}" if event.kind == "warning" else event.message, err=True
+            )
+
+    def on_result(task: ActivationTask, result: ActivationResult) -> None:
+        if verbose and not quiet:
+            seconds = (result.end - result.start).total_seconds()
+            outcome = f"{len(result.tuples)} tuple(s)" if result.succeeded else f"failed: {result.error}"
+            click.echo(
+                f"{task.activity}: activation {task.taskid} in {task.workspace} ({seconds:.1f} s): {outcome}",
+                err=True,
+            )
+
+    try:
+        summary = run_local(
+            spec,
+            store,
+            cores=cores,
+            exec_tag=exec_tag,
+            restart=restart,
+            on_event=on_event,
+            on_result=on_result,
+        )
+    except (ExecutionError, DatabaseError) as e:
+        raise click.ClickException(str(e)) from e
+    except KeyboardInterrupt:
+        click.echo("interrupted: run the same command again to resume this execution", err=True)
+        sys.exit(EXIT_INTERRUPTED)
+    finally:
+        store.close()
+    _print_summary(spec, summary)
+    if summary.aborted is not None:
+        sys.exit(1)
+    if summary.failed_activations:
+        sys.exit(EXIT_FAILED_ACTIVATIONS)
+
+
+def _print_summary(spec: WorkflowSpec, summary: RunSummary) -> None:
+    state = "finished" if summary.finished else "stopped"
+    click.echo(
+        f"{summary.workflow}: execution {summary.exec_tag} (id {summary.ewkfid}) {state} "
+        f"in {summary.elapsed:.1f} s"
+    )
+    rows = [("activity", "operator", "status", "activations", "finished", "failed", "output")]
+    for a in summary.activities:
+        activity = spec.conceptual.activity(a.tag)
+        output = activity.outputs[0].name if activity is not None else ""
+        rows.append(
+            (
+                a.tag,
+                str(a.operator),
+                str(a.status),
+                "-" if a.operator.is_query else str(a.activations),
+                "-" if a.operator.is_query else str(a.finished),
+                "-" if a.operator.is_query else str(a.failed),
+                f"{a.outputs} tuple(s) in {output}" if a.status is not Status.BLOCKED else "",
+            )
+        )
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]))]
+    for r in rows:
+        click.echo("  ".join(v.ljust(w) for v, w in zip(r, widths, strict=True)).rstrip())
+    click.echo(f"provenance: {summary.store}")
+
+
+@main.command()
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("sql")
+@click.option("--db", help=DB_HELP)
+def query(source: Path, sql: str, db: str | None) -> None:
+    """Run a read-only SQL query over a workflow's relations and the catalog.
+
+    Unqualified table names are the workflow's relations (omod1act1); the catalog is in
+    public (public.eactivation). Rows are printed separated by ';', with a header line.
+    """
+    spec = _read(source)
+    store = _store(spec, db)
+    try:
+        columns, rows = store.db.read_query(spec.schema, sql)
+    except DatabaseError as e:
+        raise click.ClickException(str(e)) from e
+    finally:
+        store.close()
+    click.echo(";".join(columns))
+    for row in rows:
+        click.echo(";".join(_text(v) for v in row))
+
+
+def _text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)

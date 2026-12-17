@@ -20,6 +20,8 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,13 +41,14 @@ class ActivationError(Exception):
     """The activation failed in one of its steps; the message says which and why."""
 
 
-def run_activation(task: ActivationTask) -> ActivationResult:
+def run_activation(task: ActivationTask, cancel: threading.Event | None = None) -> ActivationResult:
+    """Instrument, execute and extract one activation. Setting ``cancel`` stops its command."""
     result = ActivationResult(task.taskid, task.attempt, succeeded=False, start=_now(), end=_now())
     workspace = Path(task.workspace)
     try:
         values, command, extractor = _instrument(task, workspace)
         result.command_line = command
-        result.exit_status = _execute(command, workspace, task.timeout)
+        result.exit_status = _execute(command, workspace, task.timeout, cancel)
         result.stdout = _read_capped(workspace / RESULT_FILE)
         result.stderr = _read_capped(workspace / ERROR_FILE)
         if task.fail_on_nonzero_exit and result.exit_status != 0:
@@ -122,7 +125,7 @@ def _instrument_file(path: Path, tags: Callable[[str], str]) -> None:
 
 
 # -- execute --------------------------------------------------------------------------------------
-def _execute(command: str, workspace: Path, timeout: float | None) -> int:
+def _execute(command: str, workspace: Path, timeout: float | None, cancel: threading.Event | None) -> int:
     for name in (RESULT_FILE, ERROR_FILE):
         (workspace / name).unlink(missing_ok=True)
     with open(workspace / RESULT_FILE, "wb") as out, open(workspace / ERROR_FILE, "wb") as err:
@@ -135,7 +138,7 @@ def _execute(command: str, workspace: Path, timeout: float | None) -> int:
             start_new_session=True,  # its own process group, so all of it can be stopped
         )
         try:
-            code = process.wait(timeout=timeout)
+            code = _wait(process, timeout, cancel)
         except subprocess.TimeoutExpired:
             _kill_group(process)
             raise ActivationError(
@@ -145,6 +148,26 @@ def _execute(command: str, workspace: Path, timeout: float | None) -> int:
             _kill_group(process)
             raise
     return 128 - code if code < 0 else code  # killed by a signal: 128 + signal, as bash reports it
+
+
+class Cancelled(ActivationError):
+    pass
+
+
+def _wait(process: subprocess.Popen[bytes], timeout: float | None, cancel: threading.Event | None) -> int:
+    if cancel is None:
+        return process.wait(timeout=timeout)
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        if cancel.is_set():
+            _kill_group(process)
+            raise Cancelled("execute: cancelled")
+        step = 0.1 if deadline is None else min(0.1, max(0.0, deadline - time.monotonic()))
+        try:
+            return process.wait(timeout=step)
+        except subprocess.TimeoutExpired:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise
 
 
 def _kill_group(process: subprocess.Popen[bytes]) -> None:

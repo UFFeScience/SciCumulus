@@ -1,0 +1,418 @@
+"""The coordinator: activity states, activation generation, claims and results.
+
+It follows the original's ``EWorkflow.iterateExecution`` and ``EProvenance``:
+
+* An activity is BLOCKED until every activity it depends on has FINISHED. Then its input is
+  loaded (a dataset, or its upstream output) and, in the same transaction, its activations are
+  generated and it becomes RUNNING. A query activity runs its SQL instead and FINISHES.
+* An activation is READY, then RUNNING once a worker claims it. When it fails it goes back to
+  READY until it has failed ``max_failure`` times, then it is FINISHED_WITH_ERROR.
+* An activity FINISHES when all its activations are FINISHED or FINISHED_WITH_ERROR. With
+  ``user_interaction`` a failed activation stops the execution instead.
+* Running the same workflow with the same execution tag resumes it: RUNNING activations go back
+  to READY and finished work is kept.
+
+The coordinator is not thread-safe: the local runner calls it from one thread, and the gRPC
+server (cluster mode) serialises calls with a lock.
+"""
+
+from __future__ import annotations
+
+import socket
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from scicumulus.engine.dataset import DatasetError, read_dataset
+from scicumulus.engine.planning import PROGRAM_OPERATORS, InputTuple, build_task, plan_activations
+from scicumulus.engine.query import QueryError, run_query
+from scicumulus.engine.records import (
+    DUPLICATE,
+    FAILED,
+    RUNNING,
+    SUCCEEDED,
+    ActivityRow,
+    ExecutionRecords,
+    now,
+)
+from scicumulus.engine.values import FieldValueError, Value, parse_value
+from scicumulus.model import Activity, ExecModel, Operator, Status, WorkflowSpec
+from scicumulus.provenance.store import ProvenanceStore
+from scicumulus.runner.task import ActivationResult, ActivationTask
+
+
+class ExecutionError(RuntimeError):
+    """The execution cannot go on (a dataset or a query is wrong, the store refused a write)."""
+
+
+@dataclass(slots=True)
+class Event:
+    """Something that happened in the execution, for progress output (and later the UI)."""
+
+    kind: str  # execution, activity, activation, warning
+    message: str
+    activity: str | None = None
+    taskid: int | None = None
+
+
+@dataclass(slots=True)
+class ActivityProgress:
+    tag: str
+    operator: Operator
+    status: Status
+    activations: int = 0
+    finished: int = 0
+    failed: int = 0
+    pending: int = 0  # READY or RUNNING
+    outputs: int = 0  # tuples in its output relation for this execution
+
+
+@dataclass(slots=True)
+class RunSummary:
+    workflow: str
+    exec_tag: str
+    ewkfid: int
+    resumed: bool
+    store: str
+    activities: list[ActivityProgress] = field(default_factory=list)
+    aborted: str | None = None
+    elapsed: float = 0.0
+
+    @property
+    def finished(self) -> bool:
+        return self.aborted is None and all(a.status is Status.FINISHED for a in self.activities)
+
+    @property
+    def failed_activations(self) -> int:
+        return sum(a.failed for a in self.activities)
+
+
+@dataclass(slots=True)
+class _Activity:
+    model: Activity
+    actid: int
+    status: Status
+    total: int = 0
+
+
+class Coordinator:
+    def __init__(
+        self,
+        spec: WorkflowSpec,
+        store: ProvenanceStore,
+        *,
+        exec_tag: str | None = None,
+        workers: int = 1,
+        slots_per_worker: int = 1,
+        restart: bool = False,
+        on_event: Callable[[Event], None] | None = None,
+    ) -> None:
+        self.spec = spec
+        self.store = store
+        self.exec_tag = exec_tag or spec.execution.exec_tag
+        self.workers = max(1, workers)
+        self.slots_per_worker = max(1, slots_per_worker)
+        self.restart = restart
+        self.on_event = on_event
+        self.records = ExecutionRecords(store, spec)
+        self.ewkfid = 0
+        self.resumed = False
+        self.aborted: str | None = None
+        self.acts: dict[str, _Activity] = {}
+        self._by_actid: dict[int, _Activity] = {}
+        self.machines: dict[tuple[str, str], int] = {}
+        self.running: dict[int, tuple[int, str]] = {}  # taskid → (attempt, worker)
+        self.started = time.monotonic()
+        model = spec.execution.exec_model
+        if model.is_pipelined:
+            self._emit(
+                "warning",
+                f"{model} pipelines MAP activities; pipelining is not implemented yet, so this "
+                f"execution runs as {ExecModel.STA_FAF if model is ExecModel.STA_FTF else ExecModel.DYN_FAF}",
+            )
+
+    # -- setup -----------------------------------------------------------------------------------
+    def open(self) -> None:
+        """Register the workflow, create or resume the execution and prepare what can start."""
+        registration = self.store.register_workflow(self.spec)
+        with self.store.db.begin() as conn:
+            existing = self.records.find_execution(conn, self.exec_tag)
+            if existing is not None and self.restart:
+                self.records.delete_execution(conn, existing)
+                existing = None
+            if existing is None:
+                self.ewkfid = self.records.create_execution(conn, self.exec_tag)
+            else:
+                self.ewkfid, self.resumed = existing, True
+            rows = self.records.activities(conn, self.ewkfid, registration)
+            unfinished = [r.actid for r in rows.values() if r.status is Status.RUNNING]
+            requeued = self.records.requeue_running(conn, unfinished) if self.resumed else 0
+            retried = self.records.retry_failed(conn, unfinished) if self.resumed else 0
+        for activity in self.spec.conceptual.activities:
+            row: ActivityRow = rows[activity.tag]
+            self.acts[activity.tag] = _Activity(activity, row.actid, row.status)
+        self._by_actid = {a.actid: a for a in self.acts.values()}
+        if self.resumed:
+            self._emit(
+                "execution",
+                f"resuming execution {self.exec_tag} (id {self.ewkfid}): {requeued} interrupted and "
+                f"{retried} failed activation(s) will run again",
+            )
+        else:
+            self._emit("execution", f"execution {self.exec_tag} (id {self.ewkfid}) in {self.store.location}")
+        with self.store.db.begin() as conn:
+            for act in self.acts.values():
+                if act.status is Status.RUNNING and act.model.operator in PROGRAM_OPERATORS:
+                    act.total = sum(self.records.activation_counts(conn, act.actid).values())
+        self._advance()
+
+    def machine(self, hostname: str, address: str) -> int:
+        """The ``emachine`` id of a worker's host."""
+        if (hostname, address) not in self.machines:
+            with self.store.db.begin() as conn:
+                self.machines[hostname, address] = self.records.machine(conn, hostname, address)
+        return self.machines[hostname, address]
+
+    # -- progress --------------------------------------------------------------------------------
+    @property
+    def done(self) -> bool:
+        if self.aborted is not None:
+            return not self.running
+        return all(a.status.is_final for a in self.acts.values())
+
+    def _advance(self) -> None:
+        """Start the activities whose dependencies finished; finish those with nothing left to run."""
+        changed = True
+        while changed and self.aborted is None:
+            changed = False
+            for act in self.acts.values():
+                if act.status is Status.BLOCKED and all(
+                    self.acts[d].status is Status.FINISHED for d in act.model.dependencies
+                ):
+                    self._prepare(act)
+                    changed = True
+                if act.status is Status.RUNNING and act.model.operator.is_query:
+                    self._run_query(act)
+                    changed = True
+                if act.status is Status.RUNNING and act.model.operator in PROGRAM_OPERATORS:
+                    changed |= self._check_finished(act)
+
+    def _prepare(self, act: _Activity) -> None:
+        conceptual = self.spec.conceptual
+        model = act.model
+        with self.store.db.begin() as conn:
+            loaded = 0
+            for relation in model.inputs:
+                fields = model.fields_of(relation)
+                if relation.dependency is None:
+                    filename = self.spec.execution.input_files[relation.name]
+                    path = self.spec.expdir / filename
+                    try:
+                        rows = read_dataset(path, fields)
+                    except DatasetError as e:
+                        raise ExecutionError(f"activity {model.tag}: {e}") from e
+                    loaded += self.records.load_dataset(conn, self.ewkfid, relation, rows)
+                else:
+                    upstream = conceptual.activity(relation.dependency)
+                    assert upstream is not None
+                    loaded += self.records.propagate(conn, self.ewkfid, relation, fields, upstream.outputs[0])
+            act.status = Status.RUNNING
+            self.records.set_activity_status(conn, act.actid, Status.RUNNING, starttime=now())
+            if model.operator in PROGRAM_OPERATORS:
+                relation = model.inputs[0]
+                tuples = self.records.input_tuples(conn, self.ewkfid, relation, model.fields_of(relation))
+                planned = plan_activations(model, tuples, self.spec.expdir)
+                for p in planned:
+                    if p.fragment is not None:
+                        p.workspace.mkdir(parents=True, exist_ok=True)
+                        (p.workspace / p.fragment[0]).write_text(p.fragment[1], encoding="utf-8")
+                self.records.insert_activations(conn, act.actid, model, planned)
+                act.total = len(planned)
+                self._emit(
+                    "activity",
+                    f"{model.tag} ({model.operator}): {loaded} input tuple(s), {len(planned)} activation(s)",
+                    model.tag,
+                )
+            else:
+                self._emit("activity", f"{model.tag} ({model.operator}): {loaded} input tuple(s)", model.tag)
+
+    def _run_query(self, act: _Activity) -> None:
+        model = act.model
+        try:
+            tuples = run_query(self.store.db, self.spec, model, self.ewkfid)
+        except QueryError as e:
+            raise ExecutionError(str(e)) from e
+        with self.store.db.begin() as conn:
+            output = model.outputs[0]
+            self.records.insert_outputs(conn, self.ewkfid, output, [(tup.ik, tup.values) for tup in tuples])
+            act.status = Status.FINISHED
+            self.records.set_activity_status(conn, act.actid, Status.FINISHED, endtime=now())
+        self._emit("activity", f"{model.tag} finished: the query returned {len(tuples)} tuple(s)", model.tag)
+
+    def _check_finished(self, act: _Activity) -> bool:
+        with self.store.db.begin() as conn:
+            counts = self.records.activation_counts(conn, act.actid)
+            pending = counts.get(Status.READY, 0) + counts.get(Status.RUNNING, 0)
+            if pending:
+                return False
+            failed = counts.get(Status.FINISHED_WITH_ERROR, 0)
+            if failed and self.spec.execution.user_interaction:
+                self.aborted = (
+                    f"activity {act.model.tag} has {failed} failed activation(s) and user_interaction is on: "
+                    "the execution stops here. Check the provenance (eactivation.terr), fix the cause and "
+                    "run the same command again to retry them"
+                )
+                self._emit("execution", self.aborted, act.model.tag)
+                return False
+            act.status = Status.FINISHED
+            self.records.set_activity_status(conn, act.actid, Status.FINISHED, endtime=now())
+        finished = counts.get(Status.FINISHED, 0)
+        self._emit(
+            "activity", f"{act.model.tag} finished: {finished} finished, {failed} failed", act.model.tag
+        )
+        return True
+
+    # -- claims and results ----------------------------------------------------------------------
+    def claim(
+        self,
+        worker: str = "local",
+        slot: int | None = None,
+        *,
+        hostname: str | None = None,
+        address: str = "",
+    ) -> list[ActivationTask]:
+        """Activations for one free slot of a worker: one (DYN) or a static share (STA)."""
+        if self.aborted is not None:
+            return []
+        machineid = self.machine(hostname or socket.gethostname(), address)
+        dynamic = self.spec.execution.exec_model.is_dynamic
+        for act in self.acts.values():
+            if act.status is not Status.RUNNING or act.model.operator not in PROGRAM_OPERATORS:
+                continue
+            limit = 1 if dynamic else max(1, act.total // (self.workers * self.slots_per_worker))
+            with self.store.db.begin() as conn:
+                claimed = self.records.claim(
+                    conn,
+                    act.actid,
+                    limit,
+                    max_failure=self.spec.execution.max_failure,
+                    machineid=machineid,
+                    worker=worker,
+                    slot=slot,
+                )
+                if not claimed:
+                    continue
+                relation = act.model.inputs[0]
+                fields = act.model.fields_of(relation)
+                tasks = []
+                for c in claimed:
+                    first: InputTuple = self.records.input_tuple(
+                        conn, self.ewkfid, relation, fields, c.first_key
+                    )
+                    tasks.append(
+                        build_task(
+                            self.spec, act.model, c.taskid, Path(c.workspace), first, attempt=c.attempt
+                        )
+                    )
+                    self.running[c.taskid] = (c.attempt, worker)
+            return tasks
+        return []
+
+    def complete(self, result: ActivationResult) -> None:
+        """Store an activation's result: its output tuples, or a failure (retried if attempts remain)."""
+        self.running.pop(result.taskid, None)
+        with self.store.db.begin() as conn:
+            found = self.records.activation_key(conn, result.taskid)
+            act = self._by_actid.get(found[0]) if found else None
+            if found is None or act is None:
+                raise ExecutionError(f"activation {result.taskid} is not part of execution {self.ewkfid}")
+            input_key = found[1]
+            outcome = self.records.attempt_outcome(conn, result.taskid, result.attempt)
+            if outcome != RUNNING:
+                self._emit(
+                    "warning",
+                    f"ignored a late result of activation {result.taskid} "
+                    f"(attempt {result.attempt}: {outcome})",
+                    act.model.tag,
+                    result.taskid,
+                )
+                return
+            status, tries = self.records.activation_status(conn, result.taskid)
+            if status is Status.FINISHED:
+                self.records.close_attempt(conn, result, DUPLICATE)
+                return
+            rows = None
+            if result.succeeded:
+                try:
+                    rows = self._output_rows(act.model, result, input_key)
+                except FieldValueError as e:
+                    result.succeeded, result.error = False, f"extract: {e}"
+            if rows is not None:
+                output = act.model.outputs[0]
+                oks = self.records.insert_outputs(conn, self.ewkfid, output, rows)
+                self.records.store_output_keys(conn, result.taskid, act.actid, output, oks)
+                operations = {
+                    f.name.upper(): f.operation.value for f in act.model.fields if f.operation is not None
+                }
+                self.records.store_files(conn, act.actid, result, operations)
+                self.records.close_attempt(conn, result, SUCCEEDED)
+                self.records.finish_activation(conn, result, Status.FINISHED, tries)
+            else:
+                tries += 1
+                status = (
+                    Status.READY if tries < self.spec.execution.max_failure else Status.FINISHED_WITH_ERROR
+                )
+                self.records.close_attempt(conn, result, FAILED)
+                self.records.finish_activation(conn, result, status, tries)
+                again = "will run again" if status is Status.READY else "gave up"
+                self._emit(
+                    "activation",
+                    f"{act.model.tag}: activation {result.taskid} failed (attempt {result.attempt} of "
+                    f"{self.spec.execution.max_failure}, {again}): {result.error}",
+                    act.model.tag,
+                    result.taskid,
+                )
+        self._advance()
+
+    def _output_rows(
+        self, activity: Activity, result: ActivationResult, input_key: int
+    ) -> list[tuple[int, dict[str, Value]]]:
+        """Output tuples keyed by the activation's input ``ik`` (REDUCE: the group's smallest)."""
+        fields = activity.fields_of(activity.outputs[0])
+        return [
+            (input_key, {f.key: parse_value(v, f.type, f.name) for f, v in zip(fields, values, strict=True)})
+            for values in result.tuples
+        ]
+
+    # -- summary ---------------------------------------------------------------------------------
+    def summary(self) -> RunSummary:
+        result = RunSummary(
+            workflow=self.spec.conceptual.tag,
+            exec_tag=self.exec_tag,
+            ewkfid=self.ewkfid,
+            resumed=self.resumed,
+            store=self.store.location,
+            aborted=self.aborted,
+            elapsed=time.monotonic() - self.started,
+        )
+        with self.store.db.begin() as conn:
+            for act in self.acts.values():
+                counts = self.records.activation_counts(conn, act.actid)
+                result.activities.append(
+                    ActivityProgress(
+                        tag=act.model.tag,
+                        operator=act.model.operator,
+                        status=act.status,
+                        activations=sum(counts.values()),
+                        finished=counts.get(Status.FINISHED, 0),
+                        failed=counts.get(Status.FINISHED_WITH_ERROR, 0),
+                        pending=counts.get(Status.READY, 0) + counts.get(Status.RUNNING, 0),
+                        outputs=self.records.count(conn, self.ewkfid, act.model.outputs[0]),
+                    )
+                )
+        return result
+
+    def _emit(self, kind: str, message: str, activity: str | None = None, taskid: int | None = None) -> None:
+        if self.on_event is not None:
+            self.on_event(Event(kind, message, activity, taskid))

@@ -250,11 +250,12 @@ class Worker:
                         end=now(),
                         error=f"runner error: {traceback.format_exc(limit=3)}",
                     )
+                # stays in the heartbeats until the coordinator has the result: one that a worker
+                # does not report for a lease is handed out again
+                if not cancel.is_set():  # else: handed to another worker, or the worker is stopping
+                    self._send(result)
                 with self.lock:
                     self.running.pop((task.taskid, task.attempt), None)
-                if cancel.is_set():
-                    continue  # handed to another worker, or the worker is stopping
-                self._send(result)
         finally:
             freed.put(slot)
 
@@ -266,7 +267,7 @@ class Worker:
                 timeout=60.0,
             )
         except (grpc.RpcError, WorkerError, _ShutDown) as e:
-            # the coordinator hands the activation out again when this worker's lease ends
+            # the coordinator hands the activation out again: this worker stops reporting it
             self._emit(f"could not send the result of activation {result.taskid}: {_details(e)}")
             return
         if reply.accepted:

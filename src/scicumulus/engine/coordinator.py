@@ -23,7 +23,7 @@ from __future__ import annotations
 import socket
 import statistics
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -489,14 +489,21 @@ class Coordinator:
     def _attempts_of(self, taskid: int) -> list[int]:
         return [attempt for t, attempt in self.running if t == taskid]
 
-    def release(self, worker: str, outcome: str, reason: str) -> list[int]:
-        """Hand back the activations a worker was running: it left (``interrupted``) or was lost.
+    def running_on(self, worker: str) -> list[tuple[int, int]]:
+        """The (taskid, attempt) of the activations a worker is running."""
+        return [key for key, w in self.running.items() if w == worker]
+
+    def release(
+        self, worker: str, outcome: str, reason: str, only: Collection[tuple[int, int]] | None = None
+    ) -> list[int]:
+        """Hand back the activations a worker was running (``only`` those attempts, if given): it
+        left (``interrupted``), was lost, or does not have them.
 
         They go back to READY without counting as failures, as when an execution resumes. An
         activation whose worker was lost ``LOST_LIMIT`` times is FINISHED_WITH_ERROR, so that a
         program that brings its worker down cannot stop the execution forever.
         """
-        keys = [key for key, w in self.running.items() if w == worker]
+        keys = [key for key in self.running_on(worker) if only is None or key in only]
         if not keys:
             return []
         with self.store.db.begin() as conn:

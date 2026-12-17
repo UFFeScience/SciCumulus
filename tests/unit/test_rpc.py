@@ -333,6 +333,58 @@ def test_a_lost_worker_does_not_hang_the_execution(
     assert any(e.message == "worker ghost was lost: no word from the worker for 1.5 s" for e in c.events)
 
 
+def test_activations_whose_claim_reply_was_lost_are_handed_out_again(
+    tmp_path: Path, store: ProvenanceStore, cluster: Any
+) -> None:
+    """A worker that stays alive but never got its claim's reply (it gave up on the call, the
+    connection broke) must not keep the activations: the execution would never end."""
+    spec = six(tmp_path / "wf")
+    c = cluster(spec, lease=1.5)
+    stub, _ = c.stub()
+    stub.Register(pb.RegisterRequest(name="forgetful", hostname="h", slots=2))
+    claimed = stub.Claim(pb.ClaimRequest(worker_id="forgetful", free_slots=[0, 1], wait_seconds=0))
+    assert [t.taskid for a in claimed.assignments for t in a.tasks] == [1, 2]  # the reply is "lost"
+    stop = threading.Event()
+
+    def heartbeats() -> None:  # alive, but running nothing
+        while not stop.wait(0.3):
+            stub.Heartbeat(pb.HeartbeatRequest(worker_id="forgetful"))
+
+    beating = threading.Thread(target=heartbeats, daemon=True)
+    beating.start()
+    try:
+        c.add_worker("real", slots=2)
+        summary = c.wait()
+    finally:
+        stop.set()
+        beating.join(5)
+    assert summary.finished and summary.failed_activations == 0
+    attempts = rows(
+        store,
+        spec,
+        "SELECT taskid, attempt, worker, outcome FROM public.eactivation_attempt WHERE taskid <= 2",
+    )
+    assert sorted(attempts) == [(1, 1, "forgetful", LOST), (1, 2, "real", "succeeded"),
+                                (2, 1, "forgetful", LOST), (2, 2, "real", "succeeded")]  # fmt: skip
+    assert rows(store, spec, "SELECT max(failure_tries) FROM public.eactivation") == [(0,)]
+    assert not any(e.message.startswith("worker forgetful was lost") for e in c.events)  # it was alive
+    handed_back = [e.message for e in c.events if "the reply to its claim was lost" in e.message]
+    assert len(handed_back) == 2
+
+
+def test_activations_longer_than_the_lease_stay_with_their_worker(
+    tmp_path: Path, store: ProvenanceStore, cluster: Any
+) -> None:
+    spec = six(tmp_path / "wf", command="sleep 2.5; " + DOUBLE, n=2)
+    c = cluster(spec, lease=1.0)
+    c.add_worker("steady", slots=2)
+    summary = c.wait()
+    assert summary.finished and summary.failed_activations == 0
+    outcomes = rows(store, spec, "SELECT DISTINCT attempt, outcome FROM public.eactivation_attempt")
+    assert outcomes == [(1, "succeeded")]
+    assert not any("handed back" in e.message for e in c.events)
+
+
 def test_a_lost_worker_is_told_to_register_again(tmp_path: Path, cluster: Any) -> None:
     c = cluster(six(tmp_path / "wf"), lease=1.0)
     stub, _ = c.stub()

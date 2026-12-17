@@ -68,6 +68,7 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
         self.reliability_interval = reliability_interval
         self.last_reliability_check = time.monotonic()
         self.excluded: dict[int, str] = {}  # machineid → why its workers get no more work
+        self.handed_out: dict[tuple[int, int], float] = {}  # (taskid, attempt) → when, for heartbeats
 
     # -- RPCs ------------------------------------------------------------------------------------
     def Register(self, request: pb.RegisterRequest, context: grpc.ServicerContext) -> pb.RegisterReply:
@@ -117,11 +118,16 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                 if info.machineid in self.excluded:
                     info.told_done = True
                     return pb.ClaimReply(state=pb.ClaimReply.EXCLUDED, message=self.excluded[info.machineid])
+                if not context.is_active():  # the worker gave up on this call: it would never see the work
+                    return pb.ClaimReply(state=pb.ClaimReply.WAIT)
                 assignments = []
                 for slot in request.free_slots:
                     tasks = self._claim(info, slot)
                     if not tasks:
                         break
+                    now = time.monotonic()
+                    for task in tasks:
+                        self.handed_out[task.taskid, task.attempt] = now
                     assignments.append(pb.Assignment(slot=slot, tasks=[task_to_pb(t) for t in tasks]))
                 if assignments:
                     return pb.ClaimReply(state=pb.ClaimReply.WORK, assignments=assignments)
@@ -150,6 +156,8 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                 for r in request.running
                 if self.coordinator.owner(r.taskid, r.attempt) != info.worker_id
             ]
+            if context.is_active():
+                self._hand_back_forgotten(info, {(r.taskid, r.attempt) for r in request.running})
             done = self.coordinator.done
             info.told_done |= done
             return pb.HeartbeatReply(cancel=cancel, done=done)
@@ -164,6 +172,25 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
                 self._emit(f"worker {info.worker_id} left")
                 self.cond.notify_all()
             return pb.LeaveReply()
+
+    def _hand_back_forgotten(self, info: WorkerInfo, reported: set[tuple[int, int]]) -> None:
+        """Hand back the activations a worker was given a lease ago but does not report.
+
+        A worker reports an activation from the moment it gets it until the coordinator has its
+        result, so one it does not report after a whole lease never reached it: the reply to its
+        claim was lost (the worker gave up on the call, the connection broke). Without this, a
+        worker that stays alive would keep the activation, and the execution would never end.
+        """
+        now = time.monotonic()
+        forgotten = [
+            key
+            for key in self.coordinator.running_on(info.worker_id)
+            if key not in reported and now - self.handed_out.get(key, now) > self.lease
+        ]
+        if forgotten:
+            reason = "the worker does not have it (the reply to its claim was lost)"
+            self._release(info.worker_id, LOST, reason, only=forgotten)
+            self.cond.notify_all()
 
     # -- leases ----------------------------------------------------------------------------------
     def reap(self) -> list[str]:
@@ -186,6 +213,7 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
     def tick(self) -> None:
         """Periodic work: copies of slow activations (redundancy), unreliable machines."""
         with self.cond:
+            self.handed_out = {k: t for k, t in self.handed_out.items() if self.coordinator.owner(*k)}
             changed = False
             try:
                 changed = self.coordinator.tick()
@@ -269,9 +297,11 @@ class CoordinatorService(pb_grpc.CoordinatorServicer):
             self._fatal(e)
             return False
 
-    def _release(self, worker: str, outcome: str, reason: str) -> None:
+    def _release(
+        self, worker: str, outcome: str, reason: str, only: list[tuple[int, int]] | None = None
+    ) -> None:
         try:
-            self.coordinator.release(worker, outcome, reason)
+            self.coordinator.release(worker, outcome, reason, only)
         except Exception as e:
             self._fatal(e)
 

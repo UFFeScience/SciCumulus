@@ -56,8 +56,10 @@ uv run scicumulus worker coordinator-host:50051 --slots 4
 - The workflow and experiment directories must be on storage that every machine sees at the
   same path (NFS, for example), as in the original.
 - A worker that stops calling the coordinator for `--lease` seconds (30 by default) is taken
-  as lost: its activations go to other workers, and this does not count as a failure. A
-  worker stopped with Ctrl-C or SIGTERM hands its activations back at once. If a worker is
+  as lost: its activations go to other workers, and this does not count as a failure. The
+  same happens to an activation that a live worker never received (the reply to its claim
+  was lost): workers list what they hold in their heartbeats. A worker stopped with Ctrl-C
+  or SIGTERM hands its activations back at once. If a worker is
   killed outright (SIGKILL, a crash), the commands it started are killed too.
 - A restarted coordinator resumes the execution, and the workers that kept running join it
   again.

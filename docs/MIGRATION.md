@@ -153,6 +153,12 @@ until the step that implements it, which adds a test for it.
       its attempts are recorded as `interrupted`.
     - A result for an attempt that was handed to another worker is not taken, and a heartbeat
       tells a worker to stop activations that are no longer its own.
+    - A worker's heartbeats list the activations it holds, from the moment it gets one until
+      the coordinator has its result. An activation that a live worker has not listed a lease
+      after it was handed out goes back to READY, recorded as `lost`: the reply to the
+      worker's `Claim` never reached it (the call timed out, the connection broke). Without
+      this, the execution waited forever for it. The case was found while measuring speed,
+      when the machine slept with claims in flight; a test reproduces it.
     - Only the coordinator touches the provenance store; workers send the tuples and file
       descriptions they extracted. Workers see the workflow's files on shared storage, as in
       the original.

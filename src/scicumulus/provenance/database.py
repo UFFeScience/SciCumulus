@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Connection, Engine, create_engine, event, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from scicumulus.provenance.tables import CATALOG
@@ -101,20 +102,25 @@ class Database:
         connection attaches only ``public`` and that schema and is ``query_only``; on
         PostgreSQL the transaction is read-only with ``search_path`` set to the schema.
         """
-        _check_schema(schema)
+        if not self.schema_exists(schema):
+            raise DatabaseError(f"workflow schema {schema!r} does not exist in {self.url}")
         if self.directory is None:
             with self.engine.connect() as conn:
                 conn.exec_driver_sql("SET TRANSACTION READ ONLY")
                 conn.exec_driver_sql(f'SET LOCAL search_path TO "{schema}", public')
                 if timeout is not None:
                     conn.exec_driver_sql(f"SET LOCAL statement_timeout = {int(timeout * 1000)}")
-                result = conn.exec_driver_sql(sql)
-                rows = [tuple(r) for r in result]
+                try:
+                    result = conn.exec_driver_sql(sql)
+                    rows = [tuple(r) for r in result]
+                except DBAPIError as e:
+                    cancelled = e.orig is not None and e.orig.__class__.__name__ == "QueryCanceled"
+                    if cancelled and timeout is not None:
+                        raise DatabaseError(f"query failed: interrupted after {timeout:g} s") from e
+                    raise DatabaseError(f"query failed: {first_line(e.orig or e)}") from e
                 columns = list(result.keys())
                 conn.rollback()
             return columns, rows
-        if not (self.directory / f"{schema}.db").exists():
-            raise DatabaseError(f"workflow schema {schema!r} does not exist in {self.directory}")
         raw = sqlite3.connect(self.directory / "main.db", timeout=30.0)
         try:
             raw.execute(f"ATTACH DATABASE ? AS {CATALOG}", (str(self.directory / f"{CATALOG}.db"),))
@@ -127,10 +133,17 @@ class Database:
                 cursor = raw.execute(sql)
                 rows = cursor.fetchall()
             except sqlite3.Error as e:
+                if timeout is not None and str(e) == "interrupted":
+                    raise DatabaseError(f"query failed: interrupted after {timeout:g} s") from e
                 raise DatabaseError(f"query failed: {e}") from e
             return [d[0] for d in cursor.description or []], rows
         finally:
             raw.close()
+
+
+def first_line(error: BaseException) -> str:
+    """A driver's message without the SQL and position lines that follow it."""
+    return str(error).strip().splitlines()[0] if str(error).strip() else error.__class__.__name__
 
 
 def _check_schema(schema: str) -> None:

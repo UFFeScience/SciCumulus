@@ -12,12 +12,13 @@ from typing import Any
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Connection, MetaData, Table, delete, func, insert, inspect, select, text, update
+from sqlalchemy import Connection, MetaData, Table, delete, func, insert, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import OperationalError
 
 from scicumulus.model import Activity, Operator, WorkflowSpec, key
 from scicumulus.provenance import tables as t
-from scicumulus.provenance.database import Database, DatabaseError, open_database
+from scicumulus.provenance.database import Database, DatabaseError, first_line, open_database
 
 MIGRATIONS = Path(__file__).parent / "migrations"
 
@@ -213,8 +214,10 @@ class ProvenanceStore:
             prefix = f"{tag}."
             name = t.scicumulus_sequence.c.name
             conn.execute(delete(t.scicumulus_sequence).where(func.substr(name, 1, len(prefix)) == prefix))
-            for table in inspect(conn).get_table_names(schema=tag):
-                conn.execute(text(f'DROP TABLE "{tag}"."{table}"'))
+            relations = MetaData()
+            relations.reflect(conn, schema=tag)
+            for table in reversed(relations.sorted_tables):  # output relations refer to input ones
+                table.drop(conn)
         self.db.drop_schema(tag)
         return True
 
@@ -229,8 +232,17 @@ class ProvenanceStore:
 
 def open_store(target: str | Path, *, migrate: bool = True) -> ProvenanceStore:
     store = ProvenanceStore(open_database(target))
-    if migrate:
-        store.migrate()
+    try:
+        if migrate:
+            store.migrate()
+        else:
+            with store.db.begin():
+                pass  # connect now, so that a wrong address or password is reported here
+    except OperationalError as e:
+        store.close()
+        raise DatabaseError(
+            f"cannot open the provenance database {store.db.url}: {first_line(e.orig or e)}"
+        ) from e
     return store
 
 

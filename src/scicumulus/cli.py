@@ -21,8 +21,9 @@ from scicumulus.runner import ActivationResult, ActivationTask
 from scicumulus.spec import SpecError, read_spec, write_spec
 
 DB_HELP = (
-    "Provenance database: an SQLite store folder or a postgresql:// URL "
-    "(default: .scicumulus in the experiment directory)."
+    "Provenance database: an SQLite store folder or a postgresql://USER@HOST/DATABASE URL "
+    "(default: $SCICUMULUS_DB, else .scicumulus in the experiment directory). "
+    "Leave the password out of the URL and set PGPASSWORD instead."
 )
 
 
@@ -82,7 +83,7 @@ def convert(source: Path, output: Path | None, strict: bool, check: bool) -> Non
 
 @main.command()
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--db", help=DB_HELP)
+@click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
 @click.option(
     "--delete", is_flag=True, help="Remove the workflow, all its executions and its relation tables."
 )
@@ -122,7 +123,7 @@ EXIT_INTERRUPTED = 130
 
 @main.command()
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--db", help=DB_HELP)
+@click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
 @click.option(
     "--cores",
     type=click.IntRange(min=1),
@@ -245,7 +246,7 @@ def _print_summary(spec: WorkflowSpec, summary: RunSummary) -> None:
     show_default=True,
     help="Address and port to serve workers on (port 0: any free port, reported on start).",
 )
-@click.option("--db", help=DB_HELP)
+@click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
 @click.option("--exec-tag", help="Execution tag (default: workflow_exectag). Running a tag again resumes it.")
 @click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
 @click.option(
@@ -348,7 +349,7 @@ def worker(
 @main.command()
 @click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument("sql")
-@click.option("--db", help=DB_HELP)
+@click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
 def query(source: Path, sql: str, db: str | None) -> None:
     """Run a read-only SQL query over a workflow's relations and the catalog.
 

@@ -35,7 +35,7 @@ branch removes. Read the original with `git show f507250:<path>` or
 | `Chiron`, `EBody`, `EHead` (threads per core) on one machine | `scicumulus.engine.local.run_local`; `scicumulus run` |
 | `CActivation.generateActivations` per operator | `scicumulus.engine.planning`; MR_QUERY/SR_QUERY in `scicumulus.engine.query` |
 | `EActivation` instrument / execute / extract | `scicumulus.runner` |
-| `EListener` and MPI messages between ranks | `scicumulus.rpc` (coordinator and workers over gRPC; step 7) |
+| `EListener` and MPI messages between ranks | `scicumulus.rpc`: the protocol (`rpc/v1/coordinator.proto`), the coordinator's server (`rpc.server`) and the worker (`rpc.worker`); `scicumulus coordinator`, `scicumulus worker` |
 | `VSDatabase` `M_DB` / `M_Query`, PL/pgSQL `f_*` | `scicumulus.provenance` (SQLAlchemy Core, SQLite or PostgreSQL) |
 | MPJ ranks, `machines.conf` | a coordinator and pull-based workers with leases and heartbeats |
 | `SciCumulusStarter` (AWS, s3fs, GraspCC) | `scicumulus.cloud` (`CloudProvider`, `VmSizer` interfaces) |
@@ -128,14 +128,35 @@ until the step that implements it, which adds a test for it.
     - `scicumulus run --exec-tag TAG` starts or resumes another execution; `--restart`
       deletes the execution with that tag first. The exit status is 0 when every activation
       finished, 3 when some failed `max_failure` times, 1 when the execution stopped and 130
-      when interrupted (Ctrl-C stops the running commands; running again resumes).
-    - STA_FAF hands each free slot `activations / (workers × cores)` activations at once, as
-      the original handed them to each MPI rank; DYN_FAF hands out one at a time.
+      when interrupted (Ctrl-C or SIGTERM stops the running commands; running again resumes).
+    - STA_FAF hands each free slot `activations / slots` activations at once (the slots of
+      the live workers in cluster mode, the cores in local mode), as the original handed
+      `activations / (ranks × cores)` to each MPI rank; DYN_FAF hands out one at a time.
     - DYN_FTF and STA_FTF (pipelining MAP into MAP) run as DYN_FAF and STA_FAF for now, with a
       warning (planned: step 10).
     - A dataset must have exactly the columns of its relation's fields, in any order: the
       original's `COPY` also refused extra columns, but matched them by position.
-11. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
+11. **Cluster mode** *(implemented: `scicumulus.rpc`)*. The original started a fixed set of
+    MPJ ranks from `machines.conf`, and the ranks exchanged MPI messages. Now:
+    - Workers join and leave at any time. Each one registers, then pulls work: one `Claim`
+      lists its free slots and waits (up to 5 s) for activations to run in them. A worker
+      runs as many activations at once as it has slots (`--slots`, one per CPU by default).
+    - Each worker holds a lease that every call to the coordinator renews; heartbeats keep it
+      while activations run. A worker whose lease runs out is lost: its activations go back
+      to READY without counting a failure, and their attempts are recorded as `lost`. An
+      activation lost 3 times (its command may be what kills the workers) is
+      FINISHED_WITH_ERROR. A worker that stops (Ctrl-C, SIGTERM) tells the coordinator, and
+      its attempts are recorded as `interrupted`.
+    - A result for an attempt that was handed to another worker is not taken, and a heartbeat
+      tells a worker to stop activations that are no longer its own.
+    - Only the coordinator touches the provenance store; workers send the tuples and file
+      descriptions they extracted. Workers see the workflow's files on shared storage, as in
+      the original.
+    - Each worker's machine is in `emachine` (its host name and the address the coordinator
+      sees), and `eactivation_attempt.worker` names the worker that ran each attempt.
+    - An optional shared token (`--token`, `SCICUMULUS_TOKEN`) is checked on every call. There
+      is no TLS yet.
+12. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
     original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
     clear error when a file is read.
 
@@ -159,7 +180,7 @@ What changed, and why:
 | Single-column primary keys (`actid`, `relid`, `opid`, `taskid`, `fileid`) instead of `(wkfid, actid)` and similar. | The original also had unique indexes on those columns, so nothing that was unique stops being unique. `ekeyspace` refers to `eactivation` by `taskid`. |
 | `text` instead of `varchar(n)` for names, paths, command lines and the `string`/`file` fields of relations. | `eactivation.workspace varchar(150)`, `cfield.fname varchar(20)` and `varchar(250)` file paths failed on long paths and names. |
 | `eworkflow` has a unique `(tag, tagexec)`. | An execution tag identifies the run that `scicumulus run` resumes. |
-| **New table** `eactivation_attempt(taskid, attempt, machineid, worker, slot, starttime, endtime, exitstatus, outcome, error)`; `outcome` is `running`, `succeeded`, `failed`, `interrupted` or `duplicate`. | One row per attempt. `eactivation` keeps only the last one, which hides retries. |
+| **New table** `eactivation_attempt(taskid, attempt, machineid, worker, slot, starttime, endtime, exitstatus, outcome, error)`; `outcome` is `running`, `succeeded`, `failed`, `interrupted`, `lost` or `duplicate`. | One row per attempt. `eactivation` keeps only the last one, which hides retries. |
 | `ekeyspace`: the `OUTPUT` row of an activation is written when it finishes with tuples (`iik`..`fik` are their `ok` values); the original wrote it with empty keys at generation and filled it in later. For REDUCE, the `INPUT` row's `iik` and `fik` are the smallest and largest `ik` of the group, whose tuples are those with the operand values of `iik`. | One write per activation, in the transaction that stores its tuples. A REDUCE group is not a contiguous key range, which the original's key ranges assumed. |
 | No `CLUSTER ON`. | PostgreSQL maintenance with no effect on results. |
 

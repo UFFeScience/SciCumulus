@@ -1,4 +1,7 @@
 import os
+
+os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "false")  # before anything imports grpc
+
 import shutil
 import subprocess
 from collections.abc import Iterator

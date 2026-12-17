@@ -5,7 +5,8 @@ Reduce, Filter, MRQuery), generates their activations from relations of tuples, 
 them in parallel and records their provenance in a relational database.
 
 This branch reimplements SciCumulus in Python. **It is work in progress**: local mode
-works; cluster and cloud mode do not exist yet. See [Status](#status).
+and cluster mode (a coordinator and workers over gRPC) work; the Docker images, the
+PostgreSQL tests and cloud mode do not exist yet. See [Status](#status).
 
 - The original Java code is commit `f507250`.
 - What changes, and why: [docs/MIGRATION.md](docs/MIGRATION.md).
@@ -31,9 +32,33 @@ they are; `scicumulus convert` writes a cleaned copy and lists what it repaired.
 | Command | What it does |
 |---|---|
 | `scicumulus run FILE` | Run a workflow on this machine, or resume it (`--cores`, `--exec-tag`, `--restart`, `--db`). |
+| `scicumulus coordinator FILE` | Run a workflow on workers on other machines, or resume it (`--listen`, `--lease`, `--token`, `--exec-tag`, `--restart`, `--db`). |
+| `scicumulus worker HOST:PORT` | Run activations for a coordinator until its execution is over (`--slots`, `--name`, `--token`). |
 | `scicumulus query FILE SQL` | Read-only SQL over the workflow's relations and the provenance catalog (`public.*`). |
 | `scicumulus convert FILE` | Check a legacy file and write a repaired copy (`--check`, `--strict`, `-o`). |
 | `scicumulus setup FILE` | Register a workflow in a provenance store in advance, or remove it (`--delete`). |
+
+## Cluster mode
+
+One coordinator hands out activations; workers on any number of machines pull them over
+gRPC and run them. Start the coordinator, then a worker on each machine:
+
+```bash
+uv run scicumulus coordinator examples/example_1/SciCumulus.xml --listen 0.0.0.0:50051
+```
+
+```bash
+uv run scicumulus worker coordinator-host:50051 --slots 4
+```
+
+- The workflow and experiment directories must be on storage that every machine sees at the
+  same path (NFS, for example), as in the original.
+- A worker that stops calling the coordinator for `--lease` seconds (30 by default) is taken
+  as lost: its activations go to other workers, and this does not count as a failure. A
+  worker stopped with Ctrl-C or SIGTERM hands its activations back at once.
+- `--token` (or `SCICUMULUS_TOKEN`) makes workers present a shared secret. The connection is
+  not encrypted (no TLS yet), so keep the coordinator on a trusted network.
+- The coordinator exits when the execution is over, with the exit status of `scicumulus run`.
 
 ## Development
 
@@ -58,7 +83,9 @@ found (`JAVA_HOME`, Homebrew's `openjdk`, or `java` on the `PATH`).
 | Local mode: DYN_FAF, STA_FAF, `max_failure` retries, `user_interaction`, resume | done |
 | Examples 1–5 and `workflow_1` end to end, with integration tests | done |
 | DYN_FTF / STA_FTF pipelining | not yet: runs as FAF, with a warning |
-| Cluster mode (gRPC coordinator and workers, Docker Compose) | not yet |
+| Cluster mode: gRPC coordinator and pull-based workers, leases, heartbeats, lost and stopped workers | done; tested with one coordinator and two worker processes on one machine, not yet across machines |
+| Docker images and Docker Compose | not yet |
+| TLS between coordinator and workers | not yet (shared token only) |
 | PostgreSQL store | not yet tested (the code targets it; tests come with testcontainers) |
 | Redundancy and reliability (`redundancy`, `reliability`) | not yet: read, stored, not acted on |
 | Cloud mode (provider interface) | not yet |

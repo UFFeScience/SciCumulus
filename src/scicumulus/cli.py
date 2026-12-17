@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import signal
 import sys
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import click
 
 from scicumulus import __version__
-from scicumulus.engine.coordinator import Event, ExecutionError, RunSummary
+from scicumulus.engine.coordinator import Coordinator, Event, ExecutionError, RunSummary
 from scicumulus.engine.local import run_local
 from scicumulus.model import Status, WorkflowSpec
 from scicumulus.provenance import DatabaseError, ProvenanceStore, default_store_dir, open_store
+from scicumulus.rpc.server import DEFAULT_LEASE, DEFAULT_PORT, serve
+from scicumulus.rpc.worker import Worker, WorkerError
 from scicumulus.runner import ActivationResult, ActivationTask
 from scicumulus.spec import SpecError, read_spec, write_spec
 
@@ -144,11 +149,7 @@ def run(
     spec = _read(source)
     store = _store(spec, db)
 
-    def on_event(event: Event) -> None:
-        if event.kind == "warning" or not quiet:
-            click.echo(
-                f"{event.kind}: {event.message}" if event.kind == "warning" else event.message, err=True
-            )
+    on_event = _event_printer(quiet)
 
     def on_result(task: ActivationTask, result: ActivationResult) -> None:
         if verbose and not quiet:
@@ -159,6 +160,7 @@ def run(
                 err=True,
             )
 
+    _stop_on_sigterm()
     try:
         summary = run_local(
             spec,
@@ -176,8 +178,33 @@ def run(
         sys.exit(EXIT_INTERRUPTED)
     finally:
         store.close()
+    _finish(spec, summary)
+
+
+def _event_printer(quiet: bool) -> Callable[[Event], None]:
+    def on_event(event: Event) -> None:
+        if event.kind == "warning":
+            click.echo(f"warning: {event.message}", err=True)
+        elif not quiet:
+            click.echo(event.message, err=True)
+
+    return on_event
+
+
+def _stop_on_sigterm() -> None:
+    """Handle SIGTERM (docker stop, kill) like Ctrl-C, so running commands are stopped too."""
+
+    def interrupt(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, interrupt)
+
+
+def _finish(spec: WorkflowSpec, summary: RunSummary) -> None:
     _print_summary(spec, summary)
     if summary.aborted is not None:
+        click.echo(summary.aborted, err=True)
         sys.exit(1)
     if summary.failed_activations:
         sys.exit(EXIT_FAILED_ACTIVATIONS)
@@ -208,6 +235,114 @@ def _print_summary(spec: WorkflowSpec, summary: RunSummary) -> None:
     for r in rows:
         click.echo("  ".join(v.ljust(w) for v, w in zip(r, widths, strict=True)).rstrip())
     click.echo(f"provenance: {summary.store}")
+
+
+@main.command()
+@click.argument("source", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--listen",
+    default=f"0.0.0.0:{DEFAULT_PORT}",
+    show_default=True,
+    help="Address and port to serve workers on (port 0: any free port, reported on start).",
+)
+@click.option("--db", help=DB_HELP)
+@click.option("--exec-tag", help="Execution tag (default: workflow_exectag). Running a tag again resumes it.")
+@click.option("--restart", is_flag=True, help="Delete the execution with this tag first and start over.")
+@click.option(
+    "--lease",
+    type=click.FloatRange(min=1.0),
+    default=DEFAULT_LEASE,
+    show_default=True,
+    help="Seconds without word from a worker before its activations go to other workers.",
+)
+@click.option(
+    "--token",
+    envvar="SCICUMULUS_TOKEN",
+    help="Shared secret that workers must present (default: $SCICUMULUS_TOKEN).",
+)
+@click.option("-q", "--quiet", is_flag=True, help="Report only the summary and errors.")
+def coordinator(
+    source: Path,
+    listen: str,
+    db: str | None,
+    exec_tag: str | None,
+    restart: bool,
+    lease: float,
+    token: str | None,
+    quiet: bool,
+) -> None:
+    """Coordinate a workflow run by workers on other machines (cluster mode), or resume it.
+
+    Workers join with 'scicumulus worker HOST:PORT'. The workflow and experiment directories
+    must be on storage that every worker sees at the same path. The coordinator exits when the
+    execution is over, with the exit status of 'scicumulus run'.
+    """
+    spec = _read(source)
+    store = _store(spec, db)
+    on_event = _event_printer(quiet)
+    host = listen.rpartition(":")[0]
+    if not token and host not in ("127.0.0.1", "localhost", "[::1]"):
+        on_event(
+            Event(
+                "warning",
+                f"no --token: any client that reaches {listen} can join as a worker; "
+                "set SCICUMULUS_TOKEN on the coordinator and the workers",
+            )
+        )
+    _stop_on_sigterm()
+    try:
+        run = Coordinator(spec, store, exec_tag=exec_tag, restart=restart, on_event=on_event)
+        run.open()
+        summary = serve(run, listen=listen, lease=lease, token=token, on_event=on_event)
+    except (ExecutionError, DatabaseError, OSError) as e:
+        raise click.ClickException(str(e)) from e
+    except KeyboardInterrupt:
+        click.echo("interrupted: start the coordinator again to resume this execution", err=True)
+        sys.exit(EXIT_INTERRUPTED)
+    finally:
+        store.close()
+    _finish(spec, summary)
+
+
+@main.command()
+@click.argument("address", metavar="COORDINATOR")
+@click.option(
+    "--slots", type=click.IntRange(min=1), help="Activations to run at the same time (default: one per CPU)."
+)
+@click.option("--name", help="Name shown in the provenance (default: HOSTNAME-PID).")
+@click.option(
+    "--token",
+    envvar="SCICUMULUS_TOKEN",
+    help="Shared secret of the coordinator (default: $SCICUMULUS_TOKEN).",
+)
+@click.option(
+    "--connect-timeout",
+    type=click.FloatRange(min=0.0),
+    default=60.0,
+    show_default=True,
+    help="Seconds to keep trying while the coordinator cannot be reached.",
+)
+@click.option("-q", "--quiet", is_flag=True, help="Report only errors.")
+def worker(
+    address: str, slots: int | None, name: str | None, token: str | None, connect_timeout: float, quiet: bool
+) -> None:
+    """Run activations for a coordinator at COORDINATOR (HOST:PORT) until its execution is over."""
+
+    def on_event(message: str) -> None:
+        if not quiet:
+            click.echo(message, err=True)
+
+    _stop_on_sigterm()
+    node = Worker(
+        address, slots=slots, name=name, token=token, connect_timeout=connect_timeout, on_event=on_event
+    )
+    try:
+        node.run()
+    except WorkerError as e:
+        raise click.ClickException(str(e)) from e
+    except KeyboardInterrupt:
+        click.echo("interrupted: the coordinator hands this worker's activations to others", err=True)
+        sys.exit(EXIT_INTERRUPTED)
 
 
 @main.command()

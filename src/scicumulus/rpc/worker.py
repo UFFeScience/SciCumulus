@@ -1,0 +1,258 @@
+"""A worker (cluster mode): runs activations for a coordinator, one per slot at a time.
+
+It registers, claims activations for its free slots, runs each one with the runner and sends
+back the result. A heartbeat thread keeps its lease and stops activations the coordinator no
+longer counts as this worker's. When the coordinator is unreachable the worker retries for
+``connect_timeout`` seconds; when it no longer knows the worker (the lease expired, or the
+coordinator was restarted) the worker stops what it was running and registers again.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import queue
+import socket
+import threading
+import time
+import traceback
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
+
+import grpc
+
+from scicumulus import __version__
+from scicumulus.engine.records import now
+from scicumulus.rpc.convert import result_to_pb, task_from_pb
+from scicumulus.rpc.server import GRPC_OPTIONS
+from scicumulus.rpc.v1 import coordinator_pb2 as pb
+from scicumulus.rpc.v1 import coordinator_pb2_grpc as pb_grpc
+from scicumulus.runner import ActivationResult, ActivationTask, run_activation
+
+CLAIM_WAIT = 5.0
+RETRYABLE = (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED)
+
+R = TypeVar("R")
+
+
+class WorkerError(RuntimeError):
+    """The worker cannot go on (the coordinator is unreachable or refuses it)."""
+
+
+def status_of(error: grpc.RpcError) -> grpc.StatusCode | None:
+    return error.code() if isinstance(error, grpc.Call) else None
+
+
+class Worker:
+    def __init__(
+        self,
+        target: str,
+        *,
+        slots: int | None = None,
+        name: str | None = None,
+        token: str | None = None,
+        connect_timeout: float = 60.0,
+        on_event: Callable[[str], None] | None = None,
+    ) -> None:
+        self.target = target
+        self.slots = slots or os.cpu_count() or 1
+        self.hostname = socket.gethostname()
+        self.name = name or f"{self.hostname}-{os.getpid()}"
+        self.metadata = (("authorization", f"Bearer {token}"),) if token else ()
+        self.connect_timeout = connect_timeout
+        self.on_event = on_event
+        self.channel = grpc.insecure_channel(target, options=GRPC_OPTIONS)
+        self.stub: Any = pb_grpc.CoordinatorStub(self.channel)  # type: ignore[no-untyped-call]
+        self.worker_id = ""
+        self.heartbeat = 10.0
+        self.lock = threading.Lock()
+        self.running: dict[int, threading.Event] = {}  # taskid → its cancel event
+        self.stop = threading.Event()
+        self.rejoin = threading.Event()
+        self.completed = 0
+
+    # -- calls -----------------------------------------------------------------------------------
+    def _call(self, method: Callable[..., R], request: Any, timeout: float) -> R:
+        """Call the coordinator, retrying while it is unreachable (for up to ``connect_timeout``)."""
+        first_failure: float | None = None
+        delay = 0.2
+        while True:
+            try:
+                return method(request, timeout=timeout, metadata=self.metadata)
+            except grpc.RpcError as e:
+                if status_of(e) not in RETRYABLE or self.stop.is_set():
+                    raise
+                first_failure = first_failure or time.monotonic()
+                if time.monotonic() - first_failure > self.connect_timeout:
+                    details = e.details() if isinstance(e, grpc.Call) else str(e)
+                    raise WorkerError(f"cannot reach the coordinator at {self.target}: {details}") from e
+                time.sleep(delay)
+                delay = min(delay * 2, 5.0)
+
+    def register(self) -> None:
+        try:
+            reply = self._call(
+                self.stub.Register,
+                pb.RegisterRequest(
+                    name=self.name, hostname=self.hostname, slots=self.slots, version=__version__
+                ),
+                timeout=10.0,
+            )
+        except grpc.RpcError as e:
+            raise WorkerError(f"the coordinator refused the worker: {_details(e)}") from e
+        self.worker_id = reply.worker_id
+        self.heartbeat = reply.heartbeat_seconds
+        self.rejoin.clear()
+        self._emit(
+            f"joined {reply.workflow} (execution {reply.exec_tag}) at {self.target} as {self.worker_id} "
+            f"with {self.slots} slot(s)"
+        )
+
+    # -- main loop -------------------------------------------------------------------------------
+    def run(self) -> int:
+        """Run activations until the coordinator says the execution is over; returns how many."""
+        self.register()
+        beats = threading.Thread(target=self._heartbeats, name="heartbeat", daemon=True)
+        beats.start()
+        free = list(range(self.slots))
+        freed: queue.Queue[int] = queue.Queue()
+        try:
+            with ThreadPoolExecutor(max_workers=self.slots, thread_name_prefix="slot") as pool:
+                try:
+                    self._loop(pool, free, freed)
+                except BaseException:
+                    self._cancel_all()
+                    raise
+                finally:
+                    self.stop.set()
+        finally:
+            self._leave()
+        return self.completed
+
+    def _loop(self, pool: ThreadPoolExecutor, free: list[int], freed: queue.Queue[int]) -> None:
+        while True:
+            while not freed.empty():
+                free.append(freed.get_nowait())
+            if self.rejoin.is_set():
+                self._cancel_all()
+                self._emit("the coordinator no longer knows this worker: joining again")
+                self.register()
+            if not free:
+                with contextlib.suppress(queue.Empty):
+                    free.append(freed.get(timeout=1.0))
+                continue
+            try:
+                reply = self._call(
+                    self.stub.Claim,
+                    pb.ClaimRequest(
+                        worker_id=self.worker_id, free_slots=sorted(free), wait_seconds=CLAIM_WAIT
+                    ),
+                    timeout=CLAIM_WAIT + 30.0,
+                )
+            except grpc.RpcError as e:
+                if status_of(e) is grpc.StatusCode.NOT_FOUND:
+                    self.rejoin.set()
+                    continue
+                raise WorkerError(f"claim failed: {_details(e)}") from e
+            if reply.state == pb.ClaimReply.DONE:
+                self._emit(f"the execution is over; {self.completed} activation(s) run here")
+                return
+            for assignment in reply.assignments:
+                tasks = [task_from_pb(t) for t in assignment.tasks]
+                with self.lock:
+                    for task in tasks:
+                        self.running[task.taskid] = threading.Event()
+                free.remove(assignment.slot)
+                pool.submit(self._run_batch, assignment.slot, tasks, freed)
+
+    def _run_batch(self, slot: int, tasks: list[ActivationTask], freed: queue.Queue[int]) -> None:
+        try:
+            for task in tasks:
+                with self.lock:
+                    cancel = self.running.get(task.taskid)
+                if cancel is None or cancel.is_set():
+                    continue
+                try:
+                    result = run_activation(task, cancel)
+                except Exception:  # a bug in the runner must not take the slot down
+                    result = ActivationResult(
+                        task.taskid,
+                        task.attempt,
+                        succeeded=False,
+                        start=now(),
+                        end=now(),
+                        error=f"runner error: {traceback.format_exc(limit=3)}",
+                    )
+                with self.lock:
+                    self.running.pop(task.taskid, None)
+                if cancel.is_set():
+                    continue  # handed to another worker, or the worker is stopping
+                self._send(result)
+        finally:
+            freed.put(slot)
+
+    def _send(self, result: ActivationResult) -> None:
+        try:
+            reply = self._call(
+                self.stub.Complete,
+                pb.CompleteRequest(worker_id=self.worker_id, result=result_to_pb(result)),
+                timeout=60.0,
+            )
+        except (grpc.RpcError, WorkerError) as e:
+            # the coordinator hands the activation out again when this worker's lease ends
+            self._emit(f"could not send the result of activation {result.taskid}: {_details(e)}")
+            return
+        if reply.accepted:
+            self.completed += 1
+        else:
+            self._emit(f"the coordinator did not take the result of activation {result.taskid}")
+
+    # -- heartbeats ------------------------------------------------------------------------------
+    def _heartbeats(self) -> None:
+        while not self.stop.wait(self.heartbeat):
+            if self.rejoin.is_set():
+                continue
+            with self.lock:
+                running = list(self.running)
+            try:
+                reply = self.stub.Heartbeat(
+                    pb.HeartbeatRequest(worker_id=self.worker_id, running=running),
+                    timeout=max(self.heartbeat, 1.0),
+                    metadata=self.metadata,
+                )
+            except grpc.RpcError as e:
+                if status_of(e) is grpc.StatusCode.NOT_FOUND:
+                    self.rejoin.set()
+                continue  # unreachable for now: the claim loop decides when to give up
+            with self.lock:
+                for taskid in reply.cancel:
+                    if taskid in self.running:
+                        self.running[taskid].set()
+            if reply.cancel:
+                self._emit(
+                    f"stopped activation(s) {', '.join(map(str, reply.cancel))}: no longer this worker's"
+                )
+
+    # -- leaving ---------------------------------------------------------------------------------
+    def _cancel_all(self) -> None:
+        with self.lock:
+            for cancel in self.running.values():
+                cancel.set()
+
+    def _leave(self) -> None:
+        if not self.worker_id:
+            return
+        with contextlib.suppress(grpc.RpcError):  # the coordinator is gone, or the execution is over
+            self.stub.Leave(pb.LeaveRequest(worker_id=self.worker_id), timeout=5.0, metadata=self.metadata)
+        self.channel.close()
+
+    def _emit(self, message: str) -> None:
+        if self.on_event is not None:
+            self.on_event(message)
+
+
+def _details(error: BaseException) -> str:
+    if isinstance(error, grpc.Call):
+        return f"{error.code().name}: {error.details()}"
+    return str(error)

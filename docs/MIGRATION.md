@@ -16,7 +16,7 @@ branch removes. Read the original with `git show f507250:<path>` or
 | Original | Here | Notes |
 |---|---|---|
 | `Examples/example_1.zip` … `example_5.zip` | `examples/example_1` … `example_5` | Unpacked. `SciCumulus.xml`, the jars and the datasets are byte-for-byte the originals. |
-| `Examples/example_4.zip`: `exp/Input (Cópia em conflito … 2015-03-11).dataset` | `examples/example_4/exp/Input-with-F.dataset` | Renamed to an ASCII name. It is the only dataset with the `F` column that example 4's query (`WHERE F>0`) needs; the plain `Input.dataset` lacks it, so example 4 could not run as shipped. |
+| `Examples/example_4.zip`: `exp/Input (Cópia em conflito … 2015-03-11).dataset` and `exp/Input.dataset` | `examples/example_4/exp/Input.dataset` and `examples/example_4/exp/Input-without-F.dataset` | The conflict copy is the only dataset with the `F` column that example 4 declares and its query (`WHERE F>0`) needs, so it is now `Input.dataset`, the file the XML names. The shipped `Input.dataset` lacks `F`, so example 4 could not run as shipped (the original's `COPY` failed too); it is kept as `Input-without-F.dataset`. The XML is unchanged. |
 | The same kind of conflict copy in examples 2, 3 and 5 | not restored | Identical to `Input.dataset` apart from a trailing blank line. |
 | `workflows/workflow_1/SciCumulus.xml`, `bin/Sleep.jar`, `exp/Input.dataset`, `template/experiment.cmd` | `examples/workflow_1/` | Unchanged. |
 | `workflows/workflow_1/SciCumulus-cloud.xml` | not restored | It contains cloud credentials and passwords. They remain readable in the public history of this repository; if they were ever valid, they should be revoked. |

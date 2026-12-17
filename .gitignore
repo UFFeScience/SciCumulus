@@ -10,7 +10,7 @@ dist/
 .coverage
 htmlcov/
 # run output written next to the examples
-examples/*/exp/act*/
+examples/*/exp/*/
 examples/*/exp/*.db
 examples/*/exp/*.sqlite
 .DS_Store

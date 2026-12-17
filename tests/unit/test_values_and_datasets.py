@@ -65,8 +65,8 @@ def test_read_example_dataset() -> None:
 def test_example_4_needs_the_dataset_with_the_f_column() -> None:
     declared = fields("ID", "T1", "T2", "F")
     with pytest.raises(DatasetError, match="has no column for field"):
-        read_dataset(EXAMPLES / "example_4" / "exp" / "Input.dataset", declared)
-    rows = read_dataset(EXAMPLES / "example_4" / "exp" / "Input-with-F.dataset", declared)
+        read_dataset(EXAMPLES / "example_4" / "exp" / "Input-without-F.dataset", declared)
+    rows = read_dataset(EXAMPLES / "example_4" / "exp" / "Input.dataset", declared)
     assert [r["f"] for r in rows] == [1.0, 1.0, 1.0]  # the first line ends with a tab
 
 

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+# run output written next to the examples
+examples/*/exp/act*/
+examples/*/exp/*.db
+examples/*/exp/*.sqlite
+.DS_Store

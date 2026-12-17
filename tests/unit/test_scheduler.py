@@ -139,6 +139,7 @@ def test_map_chain_and_its_provenance(tmp_path: Path, store: ProvenanceStore) ->
     assert rows(store, spec, "SELECT tagexec, maximumfailures FROM public.eworkflow") == [("wf-1", 1)]
     messages = [e.message for e in events]
     assert "act1 (MAP): 3 input tuple(s), 3 activation(s)" in messages
+    assert "act2 (MAP): 3 input tuple(s), 3 activation(s)" in messages  # its upstream's output
     assert "act2 finished: 3 finished, 0 failed" in messages
 
 

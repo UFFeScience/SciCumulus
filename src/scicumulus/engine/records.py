@@ -189,8 +189,10 @@ class ExecutionRecords:
         query = select(*selected).where(source.c.ewkfid == ewkfid).order_by(source.c.ok)
         if oks is not None:
             query = query.where(source.c.ok >= oks.start, source.c.ok < oks.stop)
-        result = conn.execute(insert(target).from_select(["ewkfid", "ik", *columns], query))
-        return result.rowcount
+        # counted apart: psycopg reports no row count (-1) for INSERT ... SELECT
+        count = conn.execute(select(func.count()).select_from(query.subquery())).scalar_one()
+        conn.execute(insert(target).from_select(["ewkfid", "ik", *columns], query))
+        return int(count)
 
     def input_tuples(
         self,

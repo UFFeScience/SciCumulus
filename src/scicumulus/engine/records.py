@@ -22,12 +22,13 @@ from scicumulus.provenance.store import ProvenanceStore, Registration, workflow_
 from scicumulus.runner.task import ActivationResult
 
 # eactivation_attempt.outcome
-RUNNING, SUCCEEDED, FAILED, DUPLICATE, INTERRUPTED = (
+RUNNING, SUCCEEDED, FAILED, DUPLICATE, INTERRUPTED, LOST = (
     "running",
     "succeeded",
     "failed",
     "duplicate",
     "interrupted",
+    "lost",
 )
 
 
@@ -318,6 +319,27 @@ class ExecutionRecords:
         att = t.eactivation_attempt
         query = select(att.c.outcome).where(att.c.taskid == taskid, att.c.attempt == attempt)
         return conn.execute(query).scalar()
+
+    def release_attempt(
+        self, conn: Connection, taskid: int, attempt: int, outcome: str, error: str, lost_limit: int
+    ) -> Status:
+        """Close a running attempt whose worker left or was lost; the activation is READY again."""
+        att = t.eactivation_attempt
+        conn.execute(
+            update(att)
+            .where(att.c.taskid == taskid, att.c.attempt == attempt, att.c.outcome == RUNNING)
+            .values(outcome=outcome, endtime=now(), error=error)
+        )
+        lost = conn.execute(
+            select(func.count()).where(att.c.taskid == taskid, att.c.outcome == LOST)
+        ).scalar_one()
+        status = Status.FINISHED_WITH_ERROR if lost >= lost_limit else Status.READY
+        conn.execute(
+            update(t.eactivation)
+            .where(t.eactivation.c.taskid == taskid, t.eactivation.c.status == Status.RUNNING.value)
+            .values(status=status.value, endtime=now() if status.is_final else None)
+        )
+        return status
 
     def activation_status(self, conn: Connection, taskid: int) -> tuple[Status, int]:
         status, tries = conn.execute(

@@ -41,6 +41,9 @@ from scicumulus.model import Activity, ExecModel, Operator, Status, WorkflowSpec
 from scicumulus.provenance.store import ProvenanceStore
 from scicumulus.runner.task import ActivationResult, ActivationTask
 
+# an activation whose worker is lost this many times is given up
+LOST_LIMIT = 3
+
 
 class ExecutionError(RuntimeError):
     """The execution cannot go on (a dataset or a query is wrong, the store refused a write)."""
@@ -103,16 +106,15 @@ class Coordinator:
         store: ProvenanceStore,
         *,
         exec_tag: str | None = None,
-        workers: int = 1,
-        slots_per_worker: int = 1,
+        capacity: int = 1,
         restart: bool = False,
         on_event: Callable[[Event], None] | None = None,
     ) -> None:
         self.spec = spec
         self.store = store
         self.exec_tag = exec_tag or spec.execution.exec_tag
-        self.workers = max(1, workers)
-        self.slots_per_worker = max(1, slots_per_worker)
+        # slots of all workers: STA_* models hand each slot about activations / capacity at once
+        self.capacity = max(1, capacity)
         self.restart = restart
         self.on_event = on_event
         self.records = ExecutionRecords(store, spec)
@@ -290,7 +292,7 @@ class Coordinator:
         for act in self.acts.values():
             if act.status is not Status.RUNNING or act.model.operator not in PROGRAM_OPERATORS:
                 continue
-            limit = 1 if dynamic else max(1, act.total // (self.workers * self.slots_per_worker))
+            limit = 1 if dynamic else max(1, act.total // self.capacity)
             with self.store.db.begin() as conn:
                 claimed = self.records.claim(
                     conn,
@@ -319,9 +321,15 @@ class Coordinator:
             return tasks
         return []
 
-    def complete(self, result: ActivationResult) -> None:
-        """Store an activation's result: its output tuples, or a failure (retried if attempts remain)."""
-        self.running.pop(result.taskid, None)
+    def complete(self, result: ActivationResult) -> bool:
+        """Store an activation's result: its output tuples, or a failure (retried if attempts remain).
+
+        Returns False for a result that is not taken: a late result of an attempt that was handed
+        to another worker, or a duplicate of an activation that has already finished.
+        """
+        entry = self.running.get(result.taskid)
+        if entry is not None and entry[0] == result.attempt:
+            del self.running[result.taskid]
         with self.store.db.begin() as conn:
             found = self.records.activation_key(conn, result.taskid)
             act = self._by_actid.get(found[0]) if found else None
@@ -337,11 +345,11 @@ class Coordinator:
                     act.model.tag,
                     result.taskid,
                 )
-                return
+                return False
             status, tries = self.records.activation_status(conn, result.taskid)
             if status is Status.FINISHED:
                 self.records.close_attempt(conn, result, DUPLICATE)
-                return
+                return False
             rows = None
             if result.succeeded:
                 try:
@@ -374,6 +382,49 @@ class Coordinator:
                     result.taskid,
                 )
         self._advance()
+        return True
+
+    # -- workers ---------------------------------------------------------------------------------
+    def owner(self, taskid: int) -> str | None:
+        """The worker running an activation, if any."""
+        entry = self.running.get(taskid)
+        return None if entry is None else entry[1]
+
+    def release(self, worker: str, outcome: str, reason: str) -> list[int]:
+        """Hand back the activations a worker was running: it left (``interrupted``) or was lost.
+
+        They go back to READY without counting as failures, as when an execution resumes. An
+        activation whose worker was lost ``LOST_LIMIT`` times is FINISHED_WITH_ERROR, so that a
+        program that brings its worker down cannot stop the execution forever.
+        """
+        taskids = [t for t, (_, w) in self.running.items() if w == worker]
+        if not taskids:
+            return []
+        with self.store.db.begin() as conn:
+            for taskid in taskids:
+                attempt, _ = self.running.pop(taskid)
+                status = self.records.release_attempt(
+                    conn, taskid, attempt, outcome, f"{reason} (worker {worker})", LOST_LIMIT
+                )
+                found = self.records.activation_key(conn, taskid)
+                assert found is not None
+                act = self._by_actid[found[0]]
+                gave_up = " and gave up" if status is Status.FINISHED_WITH_ERROR else ""
+                self._emit(
+                    "activation",
+                    f"{act.model.tag}: activation {taskid} was handed back{gave_up}: "
+                    f"{reason} (worker {worker})",
+                    act.model.tag,
+                    taskid,
+                )
+        self._advance()
+        return taskids
+
+    def abort(self, message: str) -> None:
+        """Stop handing out activations: the execution cannot go on."""
+        if self.aborted is None:
+            self.aborted = message
+            self._emit("execution", message)
 
     def _output_rows(
         self, activity: Activity, result: ActivationResult, input_key: int

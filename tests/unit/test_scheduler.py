@@ -432,7 +432,7 @@ def test_static_model_gives_each_slot_its_share(tmp_path: Path, store: Provenanc
         dataset="ID;T2\n" + "".join(f"{i};{i}\n" for i in range(7)),
         execution='execmodel="STA_FAF"',
     )
-    coordinator = Coordinator(spec, store, slots_per_worker=2)
+    coordinator = Coordinator(spec, store, capacity=2)
     coordinator.open()
     assert [len(coordinator.claim("local", s)) for s in range(4)] == [3, 3, 1, 0]
     assert run_local(spec, store, cores=2, exec_tag="sta").finished

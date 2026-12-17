@@ -45,7 +45,7 @@ def run_local(
 ) -> RunSummary:
     slots = cores or default_cores(spec)
     coordinator = Coordinator(
-        spec, store, exec_tag=exec_tag, workers=1, slots_per_worker=slots, restart=restart, on_event=on_event
+        spec, store, exec_tag=exec_tag, capacity=slots, restart=restart, on_event=on_event
     )
     coordinator.open()
     results: queue.Queue[tuple[ActivationTask, ActivationResult] | _SlotFree] = queue.Queue()

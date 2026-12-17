@@ -10,11 +10,11 @@ dependencies = [
     "defusedxml>=0.7.1",
     "grpcio>=1.86.1",  # the generated code in scicumulus/rpc/v1 needs at least this
     "protobuf>=7.35.1",
+    "psycopg[binary]>=3.2",
     "sqlalchemy>=2.0.36",
 ]
 
 [project.optional-dependencies]
-postgres = ["psycopg[binary]>=3.2"]
 docker = ["docker>=7.1"]
 aws = ["boto3>=1.35"]
 
@@ -28,6 +28,7 @@ dev = [
     "pytest>=8.3",
     "pytest-timeout>=2.3",
     "ruff>=0.8",
+    "testcontainers[postgres]>=4.9",
     "types-defusedxml>=0.7.0.20260504",
     "types-grpcio>=1.86.1.20261217",
     "types-protobuf>=7.36.2.20261217",

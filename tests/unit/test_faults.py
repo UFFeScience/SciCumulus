@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -15,18 +14,11 @@ from scicumulus.engine.coordinator import Coordinator, Event
 from scicumulus.engine.local import run_local
 from scicumulus.engine.records import LOST
 from scicumulus.model import WorkflowSpec
-from scicumulus.provenance import ProvenanceStore, open_store
+from scicumulus.provenance import ProvenanceStore
 from scicumulus.runner import ActivationResult
 from tests.unit.test_scheduler import DOUBLE, act, rows, workflow
 
 FIELDS = [("ID", "io"), ("T2", "io")]
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> Iterator[ProvenanceStore]:
-    s = open_store(tmp_path / "db")
-    yield s
-    s.close()
 
 
 def spec_with(folder: Path, command: str, execution: str, n: int = 4) -> WorkflowSpec:

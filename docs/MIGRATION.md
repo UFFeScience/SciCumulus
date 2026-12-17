@@ -96,7 +96,11 @@ until the step that implements it, which adds a test for it.
    original resolved it in `public` and failed). The query runs read-only: the original
    instead refused any SQL containing `INSERT`, `DROP` or `ALTER`, even in a field name.
    Result columns are matched to the output fields by name, aliases included; the original
-   parsed the select list as text.
+   parsed the select list as text. The SQL runs on the database that holds the provenance,
+   so a query must be valid there: PostgreSQL in a cluster, as in the original, and SQLite in
+   local mode, where PostgreSQL-only syntax (`::` casts, for example) fails. Errors name the
+   cause in the database's words (`no such table: x` on SQLite, `relation "x" does not
+   exist` on PostgreSQL).
 9. **Values and files** *(implemented)*.
     - A float field without `decimalplaces` is written in full (`0.5`), and an integral value
       without decimals (`34`, as before). The original rounded such fields to integers. With

@@ -20,7 +20,7 @@ import pytest
 from scicumulus.engine.coordinator import RunSummary
 from scicumulus.engine.local import run_local
 from scicumulus.model import WorkflowSpec
-from scicumulus.provenance import ProvenanceStore, default_store_dir, open_store
+from scicumulus.provenance import ProvenanceStore, open_store
 from scicumulus.spec import read_spec
 from tests.conftest import EXAMPLES
 
@@ -50,12 +50,13 @@ class Run:
 
 
 @pytest.fixture
-def run_example(tmp_path: Path) -> Iterator[Any]:
+def run_example(tmp_path: Path, store_target: str) -> Iterator[Any]:
+    """Run an example on a copy of its folder, with its provenance in SQLite or PostgreSQL."""
     stores: list[ProvenanceStore] = []
 
     def run(name: str, cores: int | None = None) -> Run:
         spec = read_spec(copy_example(name, tmp_path))
-        store = open_store(default_store_dir(spec))
+        store = open_store(store_target)
         stores.append(store)
         summary = run_local(spec, store, cores=cores)
         result = Run(spec, store, summary)

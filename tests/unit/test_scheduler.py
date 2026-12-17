@@ -6,7 +6,6 @@ import os
 import signal
 import threading
 import time
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import quoteattr
@@ -93,13 +92,6 @@ def chain(folder: Path, second: str = DOUBLE, **kw: Any) -> WorkflowSpec:
         ),
         **kw,
     )
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> Iterator[ProvenanceStore]:
-    s = open_store(tmp_path / "db")
-    yield s
-    s.close()
 
 
 def rows(store: ProvenanceStore, spec: WorkflowSpec, sql: str) -> list[tuple[Any, ...]]:

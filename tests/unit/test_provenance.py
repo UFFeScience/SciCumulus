@@ -1,9 +1,9 @@
 """The provenance store on SQLite: catalog migrations, the Setup port and ids."""
 
 import re
-from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 from alembic.autogenerate import compare_metadata
@@ -11,19 +11,12 @@ from alembic.migration import MigrationContext
 from sqlalchemy import insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
-from scicumulus.provenance import CatalogConflict, DatabaseError, ProvenanceStore, open_database, open_store
+from scicumulus.provenance import CatalogConflict, DatabaseError, ProvenanceStore, open_database
 from scicumulus.provenance import tables as t
 from scicumulus.spec import SpecError, parse_spec, read_spec
 from tests.conftest import EXAMPLES, ROOT
 
 ADDED_TABLES = {"eactivation_attempt", "scicumulus_sequence", "alembic_version"}
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> Iterator[ProvenanceStore]:
-    s = open_store(tmp_path / "db")
-    yield s
-    s.close()
 
 
 def spec(name: str):
@@ -61,7 +54,32 @@ def test_migration_matches_the_table_definitions(store: ProvenanceStore) -> None
             conn, opts={"include_schemas": True, "version_table_schema": "public"}
         )
         diff = compare_metadata(context, t.metadata)
-    assert diff == []
+    assert significant(diff) == []
+
+
+def significant(diff: list[Any]) -> list[Any]:
+    """The differences, without those PostgreSQL's reflection makes up.
+
+    PostgreSQL reflects a foreign key to a table in the default schema (``public``) without the
+    schema, so each one shows as removed and added again; the version table is Alembic's own.
+    """
+
+    def fk(item: Any) -> tuple[str, str, str] | None:
+        if isinstance(item, tuple) and item[0] in ("add_fk", "remove_fk"):
+            target = next(iter(item[1].elements)).target_fullname.removeprefix("public.")
+            return item[0], item[1].name, target
+        return None
+
+    fks = {fk(item) for item in diff} - {None}
+    return [
+        item
+        for item in diff
+        if not (isinstance(item, tuple) and item[0] == "remove_table" and item[1].name == "alembic_version")
+        and not (
+            (f := fk(item)) is not None
+            and ({"add_fk": "remove_fk", "remove_fk": "add_fk"}[f[0]], f[1], f[2]) in fks
+        )
+    ]
 
 
 def test_migrate_twice_is_harmless(store: ProvenanceStore) -> None:
@@ -204,7 +222,7 @@ def test_delete_removes_the_workflow_and_its_schema(store: ProvenanceStore) -> N
     assert store.delete_workflow("example_1") is False
     assert not store.workflow_registered("example_1")
     assert store.workflow_registered("example_3")
-    assert not (Path(store.location) / "example_1.db").exists()
+    assert not store.db.schema_exists("example_1")
     with store.db.begin() as conn:
         assert conn.execute(text("SELECT tag FROM public.cworkflow")).all() == [("example_3",)]
         assert conn.execute(text("SELECT count(*) FROM public.crelation")).scalar() == 4

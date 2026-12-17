@@ -5,8 +5,8 @@ Reduce, Filter, MRQuery), generates their activations from relations of tuples, 
 them in parallel and records their provenance in a relational database.
 
 This branch reimplements SciCumulus in Python. **It is work in progress**: local mode
-and cluster mode (a coordinator and workers over gRPC) work; the Docker images, the
-PostgreSQL tests and cloud mode do not exist yet. See [Status](#status).
+and cluster mode (a coordinator and workers over gRPC) work, with provenance in SQLite or
+PostgreSQL; the Docker images and cloud mode do not exist yet. See [Status](#status).
 
 - The original Java code is commit `f507250`.
 - What changes, and why: [docs/MIGRATION.md](docs/MIGRATION.md).
@@ -62,6 +62,10 @@ uv run scicumulus worker coordinator-host:50051 --slots 4
 - `--token` (or `SCICUMULUS_TOKEN`) makes workers present a shared secret. The connection is
   not encrypted (no TLS yet), so keep the coordinator on a trusted network.
 - The coordinator exits when the execution is over, with the exit status of `scicumulus run`.
+- In a cluster, keep the provenance in PostgreSQL: `--db postgresql://USER@HOST/DATABASE`
+  (or `SCICUMULUS_DB`), with the password in `PGPASSWORD` rather than in the URL, which other
+  users can see in the process list. Only the coordinator connects to the database. The same
+  `--db` works with `run`, `query` and `setup`.
 
 ## Development
 
@@ -76,6 +80,11 @@ uv run ruff check . && uv run mypy
 Tests marked `java` run the examples' jar files and are skipped when no Java runtime is
 found (`JAVA_HOME`, Homebrew's `openjdk`, or `java` on the `PATH`).
 
+Tests marked `postgres` run the provenance store, the engine, cluster mode and every example
+on PostgreSQL 17, which [testcontainers](https://testcontainers.com/) starts in Docker; they
+are skipped when Docker is not running. Leave them out with `uv run pytest -m "not postgres"`
+(about half the time).
+
 ## Status
 
 | Part | State |
@@ -89,7 +98,7 @@ found (`JAVA_HOME`, Homebrew's `openjdk`, or `java` on the `PATH`).
 | Cluster mode: gRPC coordinator and pull-based workers, leases, heartbeats, lost and stopped workers | done; tested with one coordinator and two worker processes on one machine, not yet across machines |
 | Docker images and Docker Compose | not yet |
 | TLS between coordinator and workers | not yet (shared token only) |
-| PostgreSQL store | not yet tested (the code targets it; tests come with testcontainers) |
+| PostgreSQL store | done: the store, engine, cluster and example tests also run on PostgreSQL 17 (testcontainers) |
 | Redundancy (`redundancy`: copies of slow activations) | done, in local and cluster mode |
 | Reliability (`reliability`: machines with too many failures get no more work) | done in cluster mode; not applied in local mode, which has one machine |
 | Fault tests: retries, killed workers and runs, a restarted coordinator | done, with real processes on one machine |

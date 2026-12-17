@@ -20,8 +20,8 @@ LISTENING = re.compile(r"listening on 127\.0\.0\.1:(\d+)")
 class Process:
     """A CLI process whose stderr is collected by a thread (so that it never blocks on a pipe)."""
 
-    def __init__(self, *args: str, cwd: Path) -> None:
-        env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+    def __init__(self, *args: str, cwd: Path, env: dict[str, str] | None = None) -> None:
+        env = {**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})}
         self.popen = subprocess.Popen(
             [sys.executable, "-m", "scicumulus", *args],
             cwd=cwd,
@@ -72,11 +72,12 @@ class Process:
         return "\n".join(self.lines)
 
 
-def start_coordinator(source: Path, processes: list[Process], lease: float = 10, port: int = 0) -> str:
+def start_coordinator(
+    source: Path, processes: list[Process], lease: float = 10, port: int = 0, db: str | None = None
+) -> str:
     """Start a coordinator; returns its port."""
-    coordinator = Process(
-        "coordinator", str(source), "--listen", f"127.0.0.1:{port}", "--lease", str(lease), cwd=source.parent
-    )
+    options = ["--listen", f"127.0.0.1:{port}", "--lease", str(lease), *(["--db", db] if db else [])]
+    coordinator = Process("coordinator", str(source), *options, cwd=source.parent)
     processes.append(coordinator)
     return coordinator.wait_for(LISTENING).group(1)
 
@@ -98,9 +99,9 @@ def add_worker(source: Path, processes: list[Process], port: str, name: str, slo
     return worker
 
 
-def query(source: Path, sql: str) -> list[tuple[Any, ...]]:
+def query(source: Path, sql: str, db: str | None = None) -> list[tuple[Any, ...]]:
     spec = read_spec(source)
-    store = open_store(default_store_dir(spec))
+    store = open_store(db or default_store_dir(spec))
     try:
         return store.db.read_query(spec.schema, sql)[1]
     finally:

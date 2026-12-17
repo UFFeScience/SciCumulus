@@ -1,22 +1,12 @@
 """MR_QUERY activities: SQL over the workflow's relations."""
 
-from collections.abc import Iterator
-from pathlib import Path
-
 import pytest
 from sqlalchemy import insert
 
 from scicumulus.engine.query import QueryError, query_sql, run_query
-from scicumulus.provenance import DatabaseError, ProvenanceStore, open_store
+from scicumulus.provenance import DatabaseError, ProvenanceStore
 from scicumulus.spec import parse_spec, read_spec
-from tests.conftest import EXAMPLES
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> Iterator[ProvenanceStore]:
-    s = open_store(tmp_path / "db")
-    yield s
-    s.close()
+from tests.conftest import EXAMPLES, NO_SUCH_TABLE
 
 
 def load(store: ProvenanceStore, schema: str, relation: str, rows: list[dict[str, float]]) -> None:
@@ -98,7 +88,7 @@ def test_aliases_name_the_result_columns(store: ProvenanceStore) -> None:
 def test_sql_errors_are_reported(store: ProvenanceStore) -> None:
     spec = query_spec("SELECT nope FROM nowhere")
     store.register_workflow(spec)
-    with pytest.raises(QueryError, match="no such table: nowhere"):
+    with pytest.raises(QueryError, match=r"query failed: " + NO_SUCH_TABLE.format("nowhere")):
         run_query(store.db, spec, spec.conceptual.activities[0], 1)
 
 

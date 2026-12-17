@@ -19,23 +19,17 @@ import pytest
 from scicumulus.engine.coordinator import LOST_LIMIT, Coordinator, Event, RunSummary
 from scicumulus.engine.records import LOST
 from scicumulus.model import FieldType, FileOperation, Operator, Status, WorkflowSpec
-from scicumulus.provenance import ProvenanceStore, open_store
+from scicumulus.provenance import ProvenanceStore
 from scicumulus.rpc.convert import result_from_pb, result_to_pb, task_from_pb, task_to_pb
 from scicumulus.rpc.server import CoordinatorService, peer_address, serve
 from scicumulus.rpc.v1 import coordinator_pb2 as pb
 from scicumulus.rpc.v1 import coordinator_pb2_grpc as pb_grpc
 from scicumulus.rpc.worker import Worker, WorkerError
 from scicumulus.runner import ActivationResult, ActivationTask, FileField, OutputField, ProducedFile
+from tests.conftest import NO_SUCH_TABLE
 from tests.unit.test_scheduler import DOUBLE, act, rows, workflow
 
 SLOW = "sleep 0.2; " + DOUBLE
-
-
-@pytest.fixture
-def store(tmp_path: Path) -> Iterator[ProvenanceStore]:
-    s = open_store(tmp_path / "db")
-    yield s
-    s.close()
 
 
 class Cluster:
@@ -384,7 +378,8 @@ def test_an_execution_error_stops_the_workers(tmp_path: Path, store: ProvenanceS
     c = cluster(spec)
     c.add_worker("w", slots=2)
     summary = c.wait()
-    assert summary.aborted is not None and "no such table: nowhere" in summary.aborted
+    assert summary.aborted is not None
+    assert re.search(NO_SUCH_TABLE.format("nowhere"), summary.aborted), summary.aborted
     assert [(a.tag, a.status) for a in summary.activities] == [
         ("act1", Status.FINISHED),
         ("act2", Status.RUNNING),

@@ -19,7 +19,7 @@ import pytest
 
 from scicumulus.engine.coordinator import RunSummary
 from scicumulus.engine.local import run_local
-from scicumulus.model import WorkflowSpec
+from scicumulus.model import ExecModel, WorkflowSpec
 from scicumulus.provenance import ProvenanceStore, open_store
 from scicumulus.spec import read_spec
 from tests.conftest import EXAMPLES
@@ -54,8 +54,10 @@ def run_example(tmp_path: Path, store_target: str) -> Iterator[Any]:
     """Run an example on a copy of its folder, with its provenance in SQLite or PostgreSQL."""
     stores: list[ProvenanceStore] = []
 
-    def run(name: str, cores: int | None = None) -> Run:
+    def run(name: str, cores: int | None = None, model: str | None = None) -> Run:
         spec = read_spec(copy_example(name, tmp_path))
+        if model is not None:  # the examples' files say DYN_FAF
+            spec.execution.exec_model = ExecModel(model)
         store = open_store(store_target)
         stores.append(store)
         summary = run_local(spec, store, cores=cores)
@@ -117,6 +119,14 @@ def test_example_1_map_map(run_example: Any) -> None:
     assert run.rows("SELECT commandline FROM public.eactivation WHERE taskid = 1")[0][0] == (
         f"java -jar {run.spec.workflow_dir}/bin/Sleep.jar ID=0 T2=34"
     )
+
+
+@pytest.mark.parametrize("model", ["DYN_FTF", "STA_FTF"])
+def test_example_1_pipelined(run_example: Any, model: str) -> None:
+    run = run_example("example_1", model=model)
+    expected = {(0, 34), (1, 23), (2, 90)}
+    assert run.relation("OMod1Act1", "id", "t2") == expected
+    assert run.relation("OMod1Act2", "id", "t2") == expected
 
 
 def test_example_2_split_map(run_example: Any) -> None:
@@ -187,6 +197,18 @@ def test_workflow_1_template(run_example: Any) -> None:
         workspace / "experiment.cmd"
     ).read_text() == f"java -jar {run.spec.workflow_dir}/bin/Sleep.jar ID=1 T2=300"
     assert os.access(workspace / "experiment.cmd", os.X_OK)
+
+
+def test_workflow_1_pipelined(run_example: Any) -> None:
+    from tests.unit.test_pipeline import activity_times, first_start
+
+    run = run_example("workflow_1", cores=8, model="DYN_FTF")
+    assert sorted(run.rows("SELECT id, t2 FROM omod1act2")) == sorted(
+        run.rows("SELECT id, t2 FROM omod1act1")
+    )
+    assert len(run.rows("SELECT id FROM omod1act2")) == 40
+    # act2 ran tuples while act1 still had some to run
+    assert first_start(run.store, run.spec, "act2") < activity_times(run.store, run.spec)["act1"][2]
 
 
 def test_one_command_runs_an_example(tmp_path: Path) -> None:

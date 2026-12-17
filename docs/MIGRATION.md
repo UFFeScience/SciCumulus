@@ -137,8 +137,7 @@ until the step that implements it, which adds a test for it.
     - STA_FAF hands each free slot `activations / slots` activations at once (the slots of
       the live workers in cluster mode, the cores in local mode), as the original handed
       `activations / (ranks × cores)` to each MPI rank; DYN_FAF hands out one at a time.
-    - DYN_FTF and STA_FTF (pipelining MAP into MAP) run as DYN_FAF and STA_FAF for now, with a
-      warning (planned: step 10).
+    - DYN_FTF and STA_FTF pipeline MAP into MAP: see item 13.
     - A dataset must have exactly the columns of its relation's fields, in any order: the
       original's `COPY` also refused extra columns, but matched them by position.
 11. **Cluster mode** *(implemented: `scicumulus.rpc`)*. The original started a fixed set of
@@ -187,7 +186,33 @@ until the step that implements it, which adds a test for it.
       kills the commands' process groups when the pipe closes. Without it they went on
       running and writing into workspaces that a retry was using. (In the original, the
       commands of a dead JVM also went on running.)
-13. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
+13. **Pipelining (DYN_FTF, STA_FTF)** *(implemented: `scicumulus.engine.coordinator`)*. As in
+    the original (`EWorkflow.checkPipeline`), only a MAP whose input comes from a MAP is
+    pipelined, and only the first such MAP in the file for each upstream MAP; chains go on
+    (MAP → MAP → MAP). Other activities wait for their dependencies to finish, as in FAF.
+    A pipelined activity is PIPELINED (the original's status) from the moment its upstream
+    activity starts until both have finished. What changes:
+    - The original created an activation's pipelined successors when it handed the
+      activation out, and sent the chain to the same MPI rank, which ran it in order; a
+      successor whose predecessor had failed then failed too ("No output inserted in previous
+      activity"). Now a successor is created when its predecessor's output is stored, in the
+      same transaction, so a failed tuple stops there and a retried one goes on once it
+      succeeds. Workers claim the later activities first, so a tuple goes through the
+      pipeline before new ones start, but on any free slot, not always the same one. Files
+      move between activities through the shared experiment directory, as in FAF.
+    - The input relation of a pipelined activity and its numbering are the same as under
+      FAF (its `ik` is the upstream `ok`; workspaces are numbered in the order tuples
+      arrive), so the provenance of an execution has the same shape under either model.
+    - STA_FTF hands each slot a share of the first activity of the pipeline, as STA_FAF
+      does; a pipelined activity's share is computed from that activity's count, since its
+      own grows as tuples arrive.
+    - An execution resumed with another model goes on: a pipelined activity stays pipelined
+      under FAF, and under FTF a MAP whose upstream MAP is still running gets the outputs
+      stored so far, then the rest as they come.
+    - On workflow_1 with 8 slots, the first final result is ready after 0.7 s instead of
+      4.2 s under DYN_FAF; the whole run takes 7.6 s either way, since the slots are kept
+      busy in both.
+14. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
     original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
     clear error when a file is read.
 

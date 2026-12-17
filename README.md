@@ -94,7 +94,7 @@ are skipped when Docker is not running. Leave them out with `uv run pytest -m "n
 | Operators MAP, SPLIT_MAP, FILTER, REDUCE, MR_QUERY/SR_QUERY; activation generation | done |
 | Local mode: DYN_FAF, STA_FAF, `max_failure` retries, `user_interaction`, resume | done |
 | Examples 1–5 and `workflow_1` end to end, with integration tests | done |
-| DYN_FTF / STA_FTF pipelining | not yet: runs as FAF, with a warning |
+| DYN_FTF / STA_FTF pipelining (MAP into MAP) | done, in local and cluster mode |
 | Cluster mode: gRPC coordinator and pull-based workers, leases, heartbeats, lost and stopped workers | done; tested with one coordinator and two worker processes on one machine, not yet across machines |
 | Docker images and Docker Compose | not yet |
 | TLS between coordinator and workers | not yet (shared token only) |

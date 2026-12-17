@@ -23,18 +23,20 @@ class RegisterRequest(_message.Message):
     def __init__(self, name: _Optional[str] = ..., hostname: _Optional[str] = ..., slots: _Optional[int] = ..., version: _Optional[str] = ...) -> None: ...
 
 class RegisterReply(_message.Message):
-    __slots__ = ("worker_id", "heartbeat_seconds", "lease_seconds", "workflow", "exec_tag")
+    __slots__ = ("worker_id", "heartbeat_seconds", "lease_seconds", "workflow", "exec_tag", "over")
     WORKER_ID_FIELD_NUMBER: _ClassVar[int]
     HEARTBEAT_SECONDS_FIELD_NUMBER: _ClassVar[int]
     LEASE_SECONDS_FIELD_NUMBER: _ClassVar[int]
     WORKFLOW_FIELD_NUMBER: _ClassVar[int]
     EXEC_TAG_FIELD_NUMBER: _ClassVar[int]
+    OVER_FIELD_NUMBER: _ClassVar[int]
     worker_id: str
     heartbeat_seconds: float
     lease_seconds: float
     workflow: str
     exec_tag: str
-    def __init__(self, worker_id: _Optional[str] = ..., heartbeat_seconds: _Optional[float] = ..., lease_seconds: _Optional[float] = ..., workflow: _Optional[str] = ..., exec_tag: _Optional[str] = ...) -> None: ...
+    over: bool
+    def __init__(self, worker_id: _Optional[str] = ..., heartbeat_seconds: _Optional[float] = ..., lease_seconds: _Optional[float] = ..., workflow: _Optional[str] = ..., exec_tag: _Optional[str] = ..., over: _Optional[bool] = ...) -> None: ...
 
 class ClaimRequest(_message.Message):
     __slots__ = ("worker_id", "free_slots", "wait_seconds")

@@ -39,7 +39,7 @@ branch removes. Read the original with `git show f507250:<path>` or
 | `EProvenance.evaluateRunningActivations` (redundancy), `EMachine.computeReliability` / `EHead.isReliable` | `Coordinator.copy_slow_activations`; `CoordinatorService.check_reliability` |
 | `VSDatabase` `M_DB` / `M_Query`, PL/pgSQL `f_*` | `scicumulus.provenance` (SQLAlchemy Core, SQLite or PostgreSQL) |
 | MPJ ranks, `machines.conf` | a coordinator and pull-based workers with leases and heartbeats |
-| `SciCumulusStarter` (AWS, s3fs, GraspCC) | `scicumulus.cloud` (`CloudProvider`, `VmSizer` interfaces) |
+| `SciCumulusStarter` (AWS, s3fs, GraspCC) | `scicumulus.cloud`: the `CloudProvider` and `VmSizer` interfaces, the `static`, `docker` and `aws` providers and the `fixed` sizer; `scicumulus cloud run/up/status/down` |
 
 ## Behaviour that changes on purpose
 
@@ -220,7 +220,32 @@ until the step that implements it, which adds a test for it.
     - On workflow_1 with 8 slots, the first final result is ready after 0.7 s instead of
       4.2 s under DYN_FAF; the whole run takes 7.6 s either way, since the slots are kept
       busy in both.
-14. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
+14. **Cloud mode** *(implemented: `scicumulus.cloud`, `scicumulus cloud`)*. The original's
+    `SciCumulusStarter` worked only on AWS: it created a security group open to
+    `0.0.0.0/0`, a key pair and instances tagged by role (CONTROL, SUPERNODE, NODE), shared
+    the experiment through s3fs, started the MPJ ranks on them, and sized the cluster with
+    GraspCC. What changes:
+    - Machines come from a provider behind one interface (`CloudProvider`: start, list,
+      stop the machines of a named cluster). Three are built in: `static` (machines you
+      have, over SSH), `docker` (containers) and `aws` (EC2, through boto3). Others plug in
+      through the entry point group `scicumulus.providers`.
+    - Every machine runs a persistent worker, which connects out to the coordinator; the
+      coordinator runs where `scicumulus cloud run` (or `scicumulus coordinator`) runs, not
+      on a CONTROL instance, and there is no SUPERNODE. The security group that aws makes
+      for a cluster therefore has no inbound rule; it is tagged with the cluster and
+      deleted with it. No key pair is made (`-o key_name` names one of yours).
+    - Credentials come from the standard AWS chain (environment, profile, instance role),
+      never from the workflow file: its `<credentials>` element is ignored.
+    - Shared storage is the user's: the docker provider mounts the folders, and for SSH
+      machines or EC2 they must already be mounted at the same paths (NFS or EFS, for
+      example). s3fs is not used.
+    - How many machines, of which type, comes from a sizer (`VmSizer`). The built-in one
+      takes the count and type from the options or the file's first `<vm>`, and keeps to
+      `max_vm_amount`. GraspCC is not ported (see Future work).
+    - The aws provider is tested only against moto, which simulates EC2; it has never run
+      on a real AWS account. The docker provider is tested end to end with real containers;
+      `static`, with SSH replaced by a local shell.
+15. **Not ported:** constrained activations, `SLICED_MAP`, `EVALUATE` (dead code in the
     original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
     clear error when a file is read.
 
@@ -257,4 +282,6 @@ folder or PostgreSQL for more.
 ## Future work
 
 - SCQP (only a binary jar exists), the SciPhy workflow, and porting GraspCC: a pluggable
-  `VmSizer` interface is provided instead.
+  `VmSizer` interface is provided instead (entry point group `scicumulus.sizers`); its
+  `SizingRequest` carries the provenance store, so a sizer can use past executions as
+  GraspCC did.

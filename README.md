@@ -4,9 +4,11 @@ SciCumulus runs scientific workflows made of algebraic activities (Map, SplitMap
 Reduce, Filter, MRQuery), generates their activations from relations of tuples, runs
 them in parallel and records their provenance in a relational database.
 
-This branch reimplements SciCumulus in Python. **It is work in progress**: local mode
-and cluster mode (a coordinator and workers over gRPC, also as Docker Compose) work, with
-provenance in SQLite or PostgreSQL; cloud mode does not exist yet. See [Status](#status).
+This branch reimplements SciCumulus in Python. **It is work in progress**: local mode,
+cluster mode (a coordinator and workers over gRPC, also as Docker Compose) and cloud mode
+(workers on machines from a provider) work, with provenance in SQLite or PostgreSQL. Cloud
+mode is tested with SSH machines simulated locally, Docker containers, and EC2 simulated by
+[moto](https://docs.getmoto.org/), never on a real AWS account. See [Status](#status).
 
 - The original Java code is commit `f507250`.
 - What changes, and why: [docs/MIGRATION.md](docs/MIGRATION.md).
@@ -124,6 +126,77 @@ coordinator's port 50051 (set `SCICUMULUS_TOKEN` then, and keep it on a trusted 
 For programs other than Java, build an image `FROM scicumulus` that adds them; `docker
 build --build-arg JAVA=false` leaves Java out.
 
+## Cloud mode
+
+Cloud mode starts the machines for you. Each runs a persistent worker; this machine runs the
+coordinator. One command starts the machines, runs the workflow and stops them:
+
+```bash
+uv run scicumulus cloud run examples/example_1/SciCumulus.xml --provider docker --workers 2
+```
+
+The exit status is that of `scicumulus run`, and running the same command again resumes an
+interrupted execution. Where the machines come from is a provider:
+
+| Provider | Machines | Options (`-o KEY=VALUE`) |
+|---|---|---|
+| `static` | Machines you already have, over SSH; one worker per listed host | `hosts` (required, comma-separated; list a host twice for two workers), `ssh` (default `ssh`, e.g. `ssh -i KEY -l USER`), `command` (default `scicumulus`) |
+| `docker` | Containers on a Docker engine (this one, or `DOCKER_HOST`), from the image of the [Docker](#docker) section | `image` (default `scicumulus:latest`), `network` |
+| `aws` | EC2 instances, each starting its worker from its boot script | `region`, `image` (AMI), `key_name`, `subnet`, `security_group`, `user`, `command`, `boot_script` |
+
+- **Shared storage.** As in cluster mode, every machine must see the workflow and experiment
+  folders at the same paths. The docker provider mounts them into each container; with
+  `static` and `aws` it is up to you (NFS or EFS, mounted by the AMI or a custom
+  `boot_script`). The aws boot script checks that the folders exist before it starts the
+  worker.
+- **How many machines.** By default two, of the file's first `<vm>` type, each with as many
+  slots as that type has cores: `--workers`, `--vm-type` and `--slots` change that, and the
+  file's `max_vm_amount` is enforced. A different policy plugs in as a sizer (`--sizer`).
+- **Reaching the coordinator.** The machines connect to the coordinator at `--advertise`
+  (default: `host.docker.internal` for docker, else this machine's name), on the port of
+  `--listen` (default `0.0.0.0:50051`). They make no inbound connections, so the security
+  group that aws creates for a cluster has no inbound rule.
+- **Token.** `cloud run` makes a new token for each run unless `--token` (or
+  `SCICUMULUS_TOKEN`) gives one. The docker provider passes it in the containers' environment;
+  aws, in the boot script (user data). Anyone who can inspect the containers or read the
+  instance's user data can read it.
+- **Cost.** A provider that costs money (aws) asks before starting machines; `--yes` skips
+  the question. The machines stop when the run ends, unless `--keep`. A Ctrl-C stops them too.
+  On aws, instances also terminate if shut down from inside.
+
+To keep a cluster between executions, start its machines once, run coordinators as often as
+you like, and stop it:
+
+```bash
+uv run scicumulus cloud up examples/example_1/SciCumulus.xml --provider docker --token SECRET
+```
+
+```bash
+SCICUMULUS_TOKEN=SECRET uv run scicumulus coordinator examples/example_1/SciCumulus.xml
+```
+
+```bash
+uv run scicumulus cloud status examples/example_1/SciCumulus.xml --provider docker
+```
+
+```bash
+uv run scicumulus cloud down examples/example_1/SciCumulus.xml --provider docker
+```
+
+Machines belong to a cluster: `--cluster`, else the file's `cluster_name`, else the
+workflow's tag. Give each provider command the same provider options. For aws, a run looks
+like this (credentials and region come from the usual AWS chain: environment, profile or
+instance role):
+
+```bash
+uv run scicumulus cloud run wf/SciCumulus.xml --provider aws -o image=ami-0123456789abcdef0 -o subnet=subnet-0123 --vm-type c7g.xlarge --workers 4 --advertise 10.0.1.5 --db postgresql://scicumulus@db/scicumulus
+```
+
+Within the repository `uv run` has the Docker SDK and boto3; elsewhere, install the `docker`
+or `aws` extra (`pip install 'scicumulus[aws]'`). A provider or sizer of your own is a class
+that implements `scicumulus.cloud.CloudProvider` or `VmSizer`, registered under the entry
+point group `scicumulus.providers` or `scicumulus.sizers` of its package.
+
 ## Development
 
 ```bash
@@ -137,8 +210,10 @@ uv run ruff check . && uv run mypy
 Tests marked `java` run the examples' jar files and are skipped when no Java runtime is
 found (`JAVA_HOME`, Homebrew's `openjdk`, or `java` on the `PATH`).
 
-Tests marked `docker` build the image and run `docker-compose.yml` with two worker containers
-(about 20 s once the image is built); they are skipped when Docker is not running.
+Tests marked `docker` build the image, run `docker-compose.yml` with two worker containers
+and run `cloud run --provider docker` (about 30 s once the image is built); they are skipped
+when Docker is not running. The aws provider is tested against [moto](https://docs.getmoto.org/),
+which simulates EC2 in the test process: no account or network is needed.
 
 Tests marked `postgres` run the provenance store, the engine, cluster mode and every example
 on PostgreSQL 17, which [testcontainers](https://testcontainers.com/) starts in Docker; they
@@ -162,5 +237,7 @@ are skipped when Docker is not running. Leave them out with `uv run pytest -m "n
 | Redundancy (`redundancy`: copies of slow activations) | done, in local and cluster mode |
 | Reliability (`reliability`: machines with too many failures get no more work) | done in cluster mode; not applied in local mode, which has one machine |
 | Fault tests: retries, killed workers and runs, a restarted coordinator | done, with real processes on one machine |
-| Cloud mode (provider interface) | not yet |
+| Cloud mode: `cloud run/up/status/down`, provider and VM-sizing interfaces, plugins | done |
+| Cloud providers | `static` (SSH) tested with SSH replaced by a local shell; `docker` tested end to end with real containers; `aws` tested only against moto, never on a real AWS account |
+| VM sizing | a fixed sizer (machine count and type from the options or the file); GraspCC's sizing is not ported |
 | Web interface | not yet |

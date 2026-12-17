@@ -4,6 +4,7 @@ docker provider (worker containers; skipped when Docker is not running)."""
 from __future__ import annotations
 
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -20,12 +21,12 @@ from tests.unit.test_scheduler import chain
 ROOT = Path(__file__).resolve().parents[2]
 COMMAND = f"{sys.executable} -m scicumulus"
 PER_EXECUTION = """
-    SELECT w.tagexec, count(DISTINCT a.worker)
+    SELECT DISTINCT w.tagexec, a.worker
     FROM public.eactivation_attempt a
     JOIN public.eactivation e ON a.taskid = e.taskid
     JOIN public.eactivity t ON e.actid = t.actid
     JOIN public.eworkflow w ON t.wkfid = w.ewkfid
-    GROUP BY w.tagexec ORDER BY w.tagexec
+    ORDER BY w.tagexec, a.worker
 """
 
 
@@ -97,7 +98,8 @@ def test_a_standing_cluster_serves_one_coordinator_after_another(tmp_path: Path,
 
     up = cloud("up", source, *static(ssh), "--advertise", f"127.0.0.1:{port}", "--token", "lab-secret")
     assert f"cluster wf: workers wait for a coordinator at 127.0.0.1:{port}" in up.stderr
-    assert len(worker_pids("wf")) == 2
+    standing = sorted(worker_pids("wf"))
+    assert len(standing) == 2
     assert cloud("status", source, *static(ssh)).stdout.count("scicumulus-wf-") == 2
     env = {"SCICUMULUS_TOKEN": "lab-secret"}
     for tag in ("first", "second"):
@@ -105,10 +107,14 @@ def test_a_standing_cluster_serves_one_coordinator_after_another(tmp_path: Path,
             "coordinator", source, "--listen", f"127.0.0.1:{port}", "--exec-tag", tag, cwd=tmp_path, env=env
         )
         assert coordinator.finish() == 0, coordinator.stderr
-        assert "worker scicumulus-wf-0 joined" in coordinator.stderr
-    assert len(worker_pids("wf")) == 2  # still waiting for work
-    executions = query(spec.source, PER_EXECUTION)
-    assert executions == [("first", 2), ("second", 2)]
+        assert re.search(r"worker scicumulus-wf-[01] joined", coordinator.stderr)
+    # the same two workers served both executions and still wait for work. Whether both join an
+    # execution depends on timing: a waiting worker retries every few seconds, and these
+    # executions are short enough for one worker to finish alone.
+    assert sorted(worker_pids("wf")) == standing
+    workers = query(spec.source, PER_EXECUTION)
+    assert sorted({tag for tag, _ in workers}) == ["first", "second"]  # each served by 1 or 2 workers
+    assert all(name in {"scicumulus-wf-0", "scicumulus-wf-1"} for _, name in workers)
     assert "cluster wf: 2 machine(s) stopped" in cloud("down", source, *static(ssh)).stderr
     assert worker_pids("wf") == []
     assert "cluster wf has no machines" in cloud("status", source, *static(ssh)).stderr

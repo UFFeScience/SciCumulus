@@ -10,8 +10,8 @@ export const OPERATOR_HELP: Record<Operator, string> = {
   SPLIT_MAP: "One activation per input tuple; it may write many output tuples.",
   REDUCE: "One activation per group of input tuples with the same operand values.",
   FILTER: "One activation per input tuple; it keeps the tuple or drops it.",
-  MR_QUERY: "SQL over the input relation, run in the database.",
-  SR_QUERY: "SQL over the input relation, run in the database (one activation).",
+  MR_QUERY: "No activations: SQL over the workflow's relations, run in the database; its result is the output relation.",
+  SR_QUERY: "No activations: SQL over the workflow's relations, run in the database; its result is the output relation.",
 };
 
 export function newWorkflow(tag = "workflow"): WorkflowIn {

@@ -37,7 +37,7 @@ export function Relations() {
             </tbody>
           </table>
         </div>
-        <div className="sub">Fields of type file name files in the experiment folder; their content is on the activation pages.</div>
+        <div className="sub">A field of type file holds the name of a file in the experiment folder; open the activation that wrote it to read the file.</div>
       </Card>
     </div>
   );

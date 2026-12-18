@@ -20,7 +20,7 @@ WORKDIR /src
 # the dependencies first, so that a change in the code does not install them again
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --extra ui --no-install-project
-COPY README.md ./
+COPY README.md LICENSE ./
 COPY src ./src
 COPY --from=ui /src/src/scicumulus/web/static ./src/scicumulus/web/static
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev --extra ui --no-editable

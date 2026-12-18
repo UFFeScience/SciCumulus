@@ -11,6 +11,7 @@ SQL while the workflow runs.
 ![Provenance: SQLite or PostgreSQL](https://img.shields.io/badge/provenance-SQLite%20%7C%20PostgreSQL-336791)
 ![Interface: React + TypeScript](https://img.shields.io/badge/interface-React%20%2B%20TypeScript-149eca)
 ![Status: research software](https://img.shields.io/badge/status-research%20software-f2a600)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 ![An execution in the web interface: 78 activations, two of which failed after five attempts](docs/images/ui-overview.png)
 
@@ -477,5 +478,5 @@ The algebra, the engine and SciCumulus were described in these papers:
 
 ## License
 
-The repository has no license file yet, and none was found in the original code. Until one is
-added, ask the authors before reusing the code.
+SciCumulus is released under the [MIT License](LICENSE). If you use it in research, please
+cite the papers [above](#references).

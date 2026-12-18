@@ -251,9 +251,21 @@ def test_the_editor_checks_and_saves_in_the_original_format(site: Site) -> None:
     assert [a.tag for a in spec.conceptual.activities] == ["act1", "act2"]
     assert site.get("/api/workflows/wf")["summary"]["model"] == "DYN_FAF"
 
+    fresh = site.post("/api/check", {"folder": "copy", "workflow": {**workflow_in, "tag": "copy"}})
+    assert fresh["ok"] and '<conceptualWorkflow tag="copy"' in fresh["xml"]
     created = site.post("/api/workflows", {"folder": "copy", "workflow": {**workflow_in, "tag": "copy"}})
     assert created["summary"]["tag"] == "copy" and (site.root / "copy" / "SciCumulus.xml").exists()
     assert site.post("/api/workflows", {"folder": "../out", "workflow": workflow_in}, 400)
+
+
+def test_the_editor_warns_before_a_run_would_meet_another_structure(site: Site) -> None:
+    site.run("first")
+    workflow_in = site.get("/api/workflows/wf")["editable"]
+    assert site.post("/api/workflows/wf/check", workflow_in)["warnings"] == []
+    one = {**workflow_in, "activities": workflow_in["activities"][:1]}
+    warnings = site.post("/api/workflows/wf/check", one)["warnings"]
+    assert len(warnings) == 1 and "activities ['act1', 'act2'] became ['act1']" in warnings[0]
+    assert site.post("/api/workflows/wf/check", {**one, "tag": "other"})["warnings"] == []
 
 
 def test_a_read_only_interface_changes_nothing(site: Site, tmp_path: Path) -> None:

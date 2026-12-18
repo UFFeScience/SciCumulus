@@ -153,6 +153,17 @@ class ProvenanceStore:
                 )
         return Registration(spec.schema, wkfid, actids, relids, created=True)
 
+    def conflict(self, spec: WorkflowSpec) -> str | None:
+        """How ``spec`` differs from the workflow registered under its tag, or None when
+        registering it would not raise :class:`CatalogConflict`."""
+        with self.db.engine.connect() as conn:
+            wkfid = conn.execute(select(t.cworkflow.c.wkfid).where(t.cworkflow.c.tag == spec.schema)).scalar()
+            if wkfid is None:
+                return None
+            stored = _describe_catalog(conn, wkfid)
+        wanted = describe_spec(spec)
+        return None if stored == wanted else _first_difference(stored, wanted)
+
     def _reuse(self, conn: Connection, spec: WorkflowSpec, wkfid: int) -> Registration:
         stored = _describe_catalog(conn, wkfid)
         wanted = describe_spec(spec)

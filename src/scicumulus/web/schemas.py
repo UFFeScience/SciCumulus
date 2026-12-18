@@ -361,6 +361,7 @@ class SpecCheck(BaseModel):
     ok: bool
     errors: list[str]
     xml: str  # with passwords hidden
+    warnings: list[str] = []
 
 
 class RunIn(BaseModel):

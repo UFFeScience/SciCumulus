@@ -21,7 +21,7 @@ from scicumulus import __version__
 from scicumulus.model import WorkflowSpec
 from scicumulus.provenance import DatabaseError, ProvenanceStore
 from scicumulus.provenance import tables as t
-from scicumulus.spec import SpecError
+from scicumulus.spec import SpecError, parse_spec
 from scicumulus.web import edit
 from scicumulus.web import queries as q
 from scicumulus.web import schemas as s
@@ -217,7 +217,18 @@ def create_app(workspace: Workspace, *, allow_changes: bool = True, static: Path
     @app.post("/api/workflows/{wid}/check")
     def check_workflow(wid: str, body: s.WorkflowIn) -> s.SpecCheck:
         entry, spec = entry_spec(wid)
-        return edit.check(body, spec, entry.source)[0]
+        result, xml = edit.check(body, spec, entry.source)
+        store = workspace.store(spec)
+        if xml is not None and store is not None:
+            changed = parse_spec(xml, source=entry.source)
+            difference = store.conflict(changed)
+            if difference is not None:
+                result.warnings.append(
+                    f"Workflow tag {changed.conceptual.tag!r} already has executions with another structure "
+                    f"({difference}). Saving is fine, but running it then needs a new workflow tag, or "
+                    "'scicumulus setup --delete' to delete the executions recorded under this one."
+                )
+        return result
 
     @app.put("/api/workflows/{wid}")
     def save_workflow(wid: str, body: s.WorkflowIn) -> s.WorkflowDetail:
@@ -230,14 +241,21 @@ def create_app(workspace: Workspace, *, allow_changes: bool = True, static: Path
         workspace.forget(entry)
         return detail_of(entry)
 
+    def new_destination(folder_name: str) -> Path:
+        root = workspace.paths[0] if workspace.paths[0].is_dir() else workspace.paths[0].parent
+        folder = (root / folder_name).resolve()
+        if not folder.is_relative_to(root) or folder == root:
+            raise q.BadRequest("the folder must be a new folder inside " + str(root))
+        return folder / SPEC_FILE
+
+    @app.post("/api/check")
+    def check_new_workflow(body: s.NewWorkflowIn) -> s.SpecCheck:
+        return edit.check(body.workflow, None, new_destination(body.folder))[0]
+
     @app.post("/api/workflows")
     def new_workflow(body: s.NewWorkflowIn) -> s.WorkflowDetail:
         changes_allowed()
-        root = workspace.paths[0] if workspace.paths[0].is_dir() else workspace.paths[0].parent
-        folder = (root / body.folder).resolve()
-        if not folder.is_relative_to(root) or folder == root:
-            raise q.BadRequest("the folder must be a new folder inside " + str(root))
-        destination = folder / SPEC_FILE
+        destination = new_destination(body.folder)
         if destination.exists():
             raise q.BadRequest(f"{destination} exists already")
         result, xml = edit.check(body.workflow, None, destination)

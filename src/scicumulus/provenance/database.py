@@ -19,8 +19,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import psycopg
 from sqlalchemy import Connection, Engine, create_engine, event, text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from scicumulus.provenance.tables import CATALOG
@@ -110,16 +110,23 @@ class Database:
                 conn.exec_driver_sql(f'SET LOCAL search_path TO "{schema}", public')
                 if timeout is not None:
                     conn.exec_driver_sql(f"SET LOCAL statement_timeout = {int(timeout * 1000)}")
+                driver = conn.connection.driver_connection
+                assert isinstance(driver, psycopg.Connection)
                 try:
-                    result = conn.exec_driver_sql(sql)
-                    rows = [tuple(r) for r in result]
-                except DBAPIError as e:
-                    cancelled = e.orig is not None and e.orig.__class__.__name__ == "QueryCanceled"
-                    if cancelled and timeout is not None:
+                    with driver.cursor() as cursor:
+                        # A prepared statement holds one command: with several, "COMMIT; DELETE …"
+                        # would end the read-only transaction and run the rest outside it.
+                        cursor.execute(sql, prepare=True)
+                        columns = [d.name for d in cursor.description or []]
+                        rows = [tuple(r) for r in cursor.fetchall()] if cursor.description else []
+                except psycopg.errors.QueryCanceled as e:
+                    if timeout is not None:
                         raise DatabaseError(f"query failed: interrupted after {timeout:g} s") from e
-                    raise DatabaseError(f"query failed: {first_line(e.orig or e)}") from e
-                columns = list(result.keys())
-                conn.rollback()
+                    raise DatabaseError(f"query failed: {first_line(e)}") from e
+                except psycopg.Error as e:
+                    raise DatabaseError(f"query failed: {first_line(e)}") from e
+                finally:
+                    conn.rollback()
             return columns, rows
         raw = sqlite3.connect(self.directory / "main.db", timeout=30.0)
         try:
@@ -130,13 +137,13 @@ class Database:
                 deadline = time.monotonic() + timeout
                 raw.set_progress_handler(lambda: int(time.monotonic() > deadline), 10_000)
             try:
-                cursor = raw.execute(sql)
-                rows = cursor.fetchall()
+                found = raw.execute(sql)
+                rows = found.fetchall()
             except sqlite3.Error as e:
                 if timeout is not None and str(e) == "interrupted":
                     raise DatabaseError(f"query failed: interrupted after {timeout:g} s") from e
                 raise DatabaseError(f"query failed: {e}") from e
-            return [d[0] for d in cursor.description or []], rows
+            return [d[0] for d in found.description or []], rows
         finally:
             raw.close()
 

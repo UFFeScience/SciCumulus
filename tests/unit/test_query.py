@@ -70,6 +70,16 @@ def test_queries_cannot_write(store: ProvenanceStore) -> None:
         assert conn.exec_driver_sql("SELECT count(*) FROM example_4.iex4act1").scalar() == 1
 
 
+def test_a_query_cannot_end_its_read_only_transaction(store: ProvenanceStore) -> None:
+    spec = query_spec("SELECT 1")
+    store.register_workflow(spec)
+    load(store, "example_4", "IEx4Act1", [{"ewkfid": 1, "ik": 1, "id": 0, "t1": 0, "t2": 0, "f": 1}])
+    with pytest.raises(DatabaseError, match="query failed"):
+        store.db.read_query(spec.schema, "COMMIT; DELETE FROM example_4.iex4act1")
+    with store.db.begin() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM example_4.iex4act1").scalar() == 1
+
+
 def test_query_result_must_cover_the_output_fields(store: ProvenanceStore) -> None:
     spec = query_spec("SELECT %=KEY%, ID FROM iex4act1")
     store.register_workflow(spec)

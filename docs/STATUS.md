@@ -15,6 +15,7 @@ partial or left out, says how each was checked, and lists what was never tried.
   - The six original examples.
   - Reading and converting `SciCumulus.xml`.
   - The SQLite and PostgreSQL stores.
+  - The web interface (`scicumulus ui`) and the JSON API behind it.
 - **Partial.**
   - Multi-machine operation was tested only with processes and containers on one machine.
   - The `aws` provider was tested only against a simulated EC2 (moto).
@@ -27,13 +28,14 @@ partial or left out, says how each was checked, and lists what was never tried.
   - The original's per-machine CPU benchmark.
   - Constrained activations, `SLICED_MAP`, `EVALUATE` and Windows.
   - GraspCC, SCQP and SciPhy, which were out of scope.
-  - The web interface: only a mockup exists.
 
 ## How it was checked
 
-- **Tests.** 317 tests, all passing and none skipped, on the final commit. They ran on an
-  Apple M4 Pro (12 cores, 48 GB) with:
+- **Tests.** 342 Python tests, all passing and none skipped, on the final commit, and
+  the interface's 14 Vitest and 9 Playwright tests. They ran on an Apple M4 Pro (12 cores,
+  48 GB) with:
   - macOS 26.6.2 and Python 3.14.4;
+  - Node.js 26.15.0, and Google Chrome 159 for the Playwright tests;
   - Homebrew's OpenJDK 27 for the examples' Java programs;
   - Docker Desktop (engine 29.9.3) for PostgreSQL 17 through testcontainers, the image, the
     Compose cluster and the docker provider.
@@ -47,6 +49,7 @@ partial or left out, says how each was checked, and lists what was never tried.
   - A real AWS account.
   - Windows.
   - Python 3.12 and 3.13, which `pyproject.toml` allows.
+  - The interface in Firefox, Safari or on a phone, and with a screen reader.
   - More than 10,000 activations in one execution, and runs longer than a few minutes.
 
 ## Against the task
@@ -62,15 +65,27 @@ partial or left out, says how each was checked, and lists what was never tried.
 | Coordinator and workers over gRPC | done | Local mode does not use gRPC: see the changes from the plan below. |
 | Provenance behind one interface; PostgreSQL in cluster and cloud mode, an embedded database locally; schema concepts kept and changes documented | done | The tables, columns and statuses of the original catalog are kept; a test compares them with the original SQL; changes are in [MIGRATION.md](MIGRATION.md#schema-changes). |
 | Read SciCumulus.xml as it is, or convert it | done | All six original files are read unchanged, with repairs reported; `scicumulus convert` writes a cleaned copy. Example 4 uses the original's other copy of its dataset, the one with the `F` column. |
-| Docker images and docker-compose.yml | done | One image (630 MB with Java, 349 MB without). |
+| Docker images and docker-compose.yml | done | One image: 656 MB with Java and the web interface (630 MB before the interface; 349 MB without Java, not measured again). |
 | Examples 1–5 and workflow_1, one command each, with a README | done | `examples/*/README.md`. |
-| Unit tests for each operator, the XML parser, activation generation | done | 285 unit tests. |
+| Unit tests for each operator, the XML parser, activation generation | done | 310 unit tests. |
 | Integration tests of every example in local mode, checking output relations and provenance; Testcontainers for PostgreSQL | done | `test_examples`: 19 tests, 9 of them on PostgreSQL 17. |
 | A multi-node test, 1 coordinator and at least 2 workers | done, on one machine | Worker processes, and worker containers on a Compose network. |
 | Fault tests: retries up to `max_failure`; a dead worker does not hang the workflow | done | Killed workers (SIGKILL), lost leases, a restarted coordinator, a killed local run, lost claim replies. |
 | Compare with the original: same inputs, same outputs | **not done** | Step 13 of the plan (the original jars on Java 8 and an old PostgreSQL, in containers) was skipped. The examples' expected outputs come from running their original programs under the new engine and from reading the original code, not from running the original engine. |
 | Report honestly; no "complete" or "production-ready" in the README unless every test passes | this report | The README uses neither word. |
 | Future work: SCQP, SciPhy, a pluggable VM-sizing interface instead of GraspCC | interface done | `VmSizer`; its `SizingRequest` carries the provenance store, as GraspCC used past executions. |
+
+## The web interface
+
+The interface was not part of the task; it was planned afterwards (steps 15 and 16) from a
+mockup of eight screens.
+
+| Part | State | Evidence and limits |
+|---|---|---|
+| JSON API (`scicumulus.web`, FastAPI) | done | `test_web`: 23 tests; those that read a store run once on SQLite and once on PostgreSQL 17. Read-only SQL, path traversal refused, passwords hidden, `--read-only` refusing changes, runs started and stopped. |
+| Pages: workflows and runs, executions, overview, timeline, relations and lineage, activation, compare, SQL, editor | done | Vitest for the formatting, the editor's model, the state labels and the slow-attempt rule; Playwright drives every page against `scicumulus ui` on a demo workflow with a failure. Checked by hand against the mockup in the browser. |
+| Docker | done | The image builds the pages; `docker compose --profile ui up ui` served the examples over PostgreSQL and showed a cluster execution of example_1. |
+| Who can use it | one person | No accounts, no TLS. It listens on 127.0.0.1 unless told otherwise, and warns when it does not. |
 
 ## Speed
 
@@ -130,6 +145,32 @@ The first cluster measurement hung: 2 of 10,000 activations stayed RUNNING forev
   the fix. `test_activations_longer_than_the_lease_stay_with_their_worker` checks the
   opposite case: an activation that runs longer than the lease stays with its worker.
 
+Building the interface turned up three more:
+
+- **A query could write on PostgreSQL.** The read-only transaction did not stop
+  `COMMIT; DELETE FROM …`: the first statement ended the transaction, and the second ran
+  outside it. `scicumulus query`, MR_QUERY activities and the interface all go through this
+  code. A query is now sent as one prepared statement, which PostgreSQL refuses to split.
+  `test_a_query_cannot_end_its_read_only_transaction` fails without the fix.
+- **A run started after an edit stopped at once** when the edit changed the workflow's
+  structure: the store refuses a known workflow tag with other activities. The editor now
+  warns about this before saving.
+- **The executions page missed a run** that had not yet registered when the page loaded; it
+  now refreshes every few seconds. A Playwright test caught it.
+
+Two more tests depended on timing, and failed for the first time during this report's final
+runs:
+
+- **The Compose test** checked that both worker containers ran part of example 1, which takes
+  under a second in a container. A worker that started before the coordinator listened could
+  still be waiting to retry (up to 5 s) when the other worker had finished everything. The
+  test now runs a copy whose activations last at least 3 s, with one slot per worker, so the
+  second worker always joins in time. It passed three times in a row; before, three times out
+  of three it failed.
+- **A browser test** looked for the text "2 of 2" (an attempt count), which also matched
+  "22 of 23" when the failed activation happened to be number 22. It now matches the exact
+  text; 20 runs in a row passed.
+
 The full suite also caught a test that depended on timing: two persistent workers serving two
 short executions. A waiting worker retries every few seconds, so one worker can finish a short
 execution alone. The test now checks that the same two workers served both executions, rather
@@ -144,6 +185,8 @@ than that both joined each one.
   directly, and each runs its command in a subprocess. Both modes use the same coordinator
   code, and a test checks that cluster mode gives the same relations as local mode.
 - **Step 13, the comparison with the original, was skipped** at the author's request.
+- **The interface's tables are plain HTML tables,** paged and sorted by the API, not TanStack
+  Table as planned: no table needed more.
 - **Added beyond the plan:**
   - persistent workers (`--persistent`);
   - `scicumulus cloud up/status/down`;
@@ -164,4 +207,7 @@ In rough order of what would most raise confidence:
    provenance writes and the claims.
 5. **Port the per-machine CPU benchmark,** to fill `emachine.mflopspersecond`.
 6. **Port GraspCC** as a `VmSizer`; also SCQP and the SciPhy workflow.
-7. **Build the web interface** (the two UI steps after this one); a mockup exists.
+7. **Run the tests in continuous integration** (GitHub Actions); today they run only on the
+   author's machine.
+8. **Try the interface in Firefox and Safari,** give the timeline a table view as the other
+   charts have, and add sign-in and TLS before anyone serves it beyond their own machine.

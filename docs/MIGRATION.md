@@ -41,6 +41,7 @@ branch removes. Read the original with `git show f507250:<path>` or
 | `VSDatabase` `M_DB` / `M_Query`, PL/pgSQL `f_*` | `scicumulus.provenance` (SQLAlchemy Core, SQLite or PostgreSQL) |
 | MPJ ranks, `machines.conf` | a coordinator and pull-based workers with leases and heartbeats |
 | `SciCumulusStarter` (AWS, s3fs, GraspCC) | `scicumulus.cloud`: the `CloudProvider` and `VmSizer` interfaces, the `static`, `docker` and `aws` providers and the `fixed` sizer; `scicumulus cloud run/up/status/down` |
+| none (provenance was read with SQL clients) | `scicumulus.web` (JSON API) and `ui/` (React pages); `scicumulus ui` |
 
 ## Behaviour that changes on purpose
 
@@ -94,7 +95,9 @@ until the step that implements it, which adds a test for it.
    case-insensitive disks: `Reduce.jar` opens `IMod1Act1.hfrag`).
 8. **MR_QUERY and SR_QUERY** *(implemented: `scicumulus.engine.query`)*. Unqualified table
    names refer to the workflow's own relations (example 4 writes `FROM iex4act1`; the
-   original resolved it in `public` and failed). The query runs read-only: the original
+   original resolved it in `public` and failed). The query runs read-only, sent to PostgreSQL
+   as one prepared statement so that it cannot end its read-only transaction
+   (`COMMIT; DELETE …`): the original
    instead refused any SQL containing `INSERT`, `DROP` or `ALTER`, even in a field name.
    Result columns are matched to the output fields by name, aliases included; the original
    parsed the select list as text. The SQL runs on the database that holds the provenance,
@@ -256,6 +259,20 @@ until the step that implements it, which adds a test for it.
     original) and Windows command handling. `SLICED_MAP` and `EVALUATE` are rejected with a
     clear error when a file is read. Nor is the CPU benchmark that the original ran on each
     machine (`EMachine` with `ALinpack`): `emachine.mflopspersecond` stays empty.
+
+## The web interface
+
+New in this version; the original had none. `scicumulus ui` serves pages over the same
+provenance stores (see the README).
+
+- It reads provenance through the same read-only path as `scicumulus query`, and never writes
+  it: runs and Stop use the `scicumulus` commands.
+- Its editor saves `SciCumulus.xml` with the same writer as `scicumulus convert`, so a saved
+  file loses comments and the `<credentials>`, `<binary>` and `<query>` elements, and its
+  `workflow_dir` becomes relative to the file. The previous file is kept as
+  `SciCumulus.xml.bak`.
+- Workflows whose activities do not have exactly one input and one output relation are shown
+  but not editable.
 
 ## Schema changes
 

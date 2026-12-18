@@ -14,6 +14,12 @@
 #   SCICUMULUS_TOKEN     shared secret between the coordinator and the workers (default: none)
 #   SCICUMULUS_DB_PASSWORD  password of the PostgreSQL user (default: scicumulus)
 #
+# The web interface is an optional service:
+#   docker compose --profile ui up ui
+# serves it at http://127.0.0.1:8000 (SCICUMULUS_UI_PORT), over the same PostgreSQL and the
+# workflows in SCICUMULUS_WORKDIR. It listens on every address inside its container, but the
+# port is published on this machine's loopback address only.
+#
 # The provenance stays in the "provenance" volume: query it with
 #   docker compose run --rm coordinator query /work/example_1/SciCumulus.xml "SELECT * FROM omod1act2"
 # and remove everything with "docker compose down -v".
@@ -70,6 +76,20 @@ services:
       replicas: ${SCICUMULUS_WORKERS:-2}
     depends_on:
       - coordinator
+
+  ui:
+    <<: *scicumulus
+    pull_policy: never
+    profiles: ["ui"]
+    command: ["ui", "/work", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      SCICUMULUS_DB: postgresql://scicumulus@postgres/scicumulus
+      PGPASSWORD: ${SCICUMULUS_DB_PASSWORD:-scicumulus}
+    ports:
+      - "127.0.0.1:${SCICUMULUS_UI_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   provenance:

@@ -52,6 +52,11 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/scicumulus"]
+# the built web interface (npm run build in ui/) is not in git, but goes into the wheel
+artifacts = ["src/scicumulus/web/static/"]
+
+[tool.hatch.build.targets.sdist]
+artifacts = ["src/scicumulus/web/static/"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

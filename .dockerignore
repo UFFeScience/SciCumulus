@@ -4,4 +4,9 @@
 !uv.lock
 !README.md
 !src/
+!ui/
 **/__pycache__
+src/scicumulus/web/static
+ui/node_modules
+ui/test-results
+ui/playwright-report

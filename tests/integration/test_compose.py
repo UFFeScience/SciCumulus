@@ -30,6 +30,7 @@ class Compose:
             "SCICUMULUS_WORKDIR": str(work),
             "SCICUMULUS_UID": str(os.getuid()),
             "SCICUMULUS_GID": str(os.getgid()),
+            "SCICUMULUS_SLOTS": "1",
         }
         for name in ("SCICUMULUS_WORKFLOW", "SCICUMULUS_EXEC_TAG", "SCICUMULUS_TOKEN", "SCICUMULUS_WORKERS"):
             self.env.pop(name, None)
@@ -50,7 +51,14 @@ class Compose:
 def compose(tmp_path: Path) -> Iterator[Any]:
     if subprocess.run(["docker", "info"], capture_output=True, check=False).returncode != 0:
         pytest.skip("Docker is not running")
-    copy_example("example_1", tmp_path / "work")
+    xml = copy_example("example_1", tmp_path / "work")
+    # Example 1 takes well under a second, so one worker could run all of it before the other
+    # reaches the coordinator: a worker started before the coordinator listens retries up to 5 s
+    # apart. With one slot per worker and activations of at least 3 s, the first worker cannot
+    # reach act1's third activation before 6 s, so the second one always takes part.
+    text = xml.read_text()
+    assert text.count('activation="java') == 2
+    xml.write_text(text.replace('activation="java', 'activation="sleep 3; java'))
     project = Compose(tmp_path / "work")
     built = project("build", "-q", timeout=900)
     assert built.returncode == 0, built.stderr

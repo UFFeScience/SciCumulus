@@ -38,7 +38,7 @@ test("the timeline draws attempts and shows one when clicked", async ({ page }) 
   const selected = page.locator("section, .card").filter({ has: page.getByRole("heading", { name: "Selected" }) });
   await expect(selected).toContainText("Failed");
   await selected.getByRole("link", { name: "Open activation" }).click();
-  await expect(page.getByText("2 of 2")).toBeVisible();
+  await expect(page.getByText("2 of 2", { exact: true })).toBeVisible(); // attempt 2 of 2
   await expect(page.getByText("Standard output")).toBeVisible();
 });
 

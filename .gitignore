@@ -15,3 +15,5 @@ examples/*/exp/*.db
 examples/*/exp/*.sqlite
 .DS_Store
 examples/*/exp/.scicumulus/
+# the built web interface (npm run build in ui/)
+src/scicumulus/web/static/

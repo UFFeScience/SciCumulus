@@ -1,0 +1,24 @@
+<?xml version='1.0' encoding='utf-8'?>
+<SciCumulus>
+	<environment type="LOCAL" />
+	<constraint workflow_exectag="demo-a" cores="4" />
+	<workspace workflow_dir="." />
+	<conceptualWorkflow tag="demo" description="Two MAP activities in shell, for the interface's browser tests">
+		<activity tag="act1" description="sleeps a little, fails where a fail file exists, doubles T2" type="MAP" activation="sleep 0.%=T1%; if [ -e %=WFDIR%/fail%=ID% ]; then echo no; exit 1; fi; printf 'ID;T2\n%s;%s\n' %=ID% $((%=T2% * 2)) &gt; ERelation.txt">
+			<relation reltype="Input" name="IAct1" />
+			<relation reltype="Output" name="OAct1" />
+			<field name="ID" type="float" input="IAct1" output="OAct1" decimalplaces="0" />
+			<field name="T1" type="float" input="IAct1" decimalplaces="0" />
+			<field name="T2" type="float" input="IAct1" output="OAct1" decimalplaces="0" />
+		</activity>
+		<activity tag="act2" description="doubles T2 again" type="MAP" activation="sleep 0.1; printf 'ID;T2\n%s;%s\n' %=ID% $((%=T2% * 2)) &gt; ERelation.txt">
+			<relation reltype="Input" name="IAct2" dependency="act1" />
+			<relation reltype="Output" name="OAct2" />
+			<field name="ID" type="float" input="IAct2" output="OAct2" decimalplaces="0" />
+			<field name="T2" type="float" input="IAct2" output="OAct2" decimalplaces="0" />
+		</activity>
+	</conceptualWorkflow>
+	<executionWorkflow tag="demo" execmodel="DYN_FAF" expdir="%=WFDIR%/exp" max_failure="2" user_interaction="false" redundancy="false">
+		<relation name="IAct1" filename="input.dataset" />
+	</executionWorkflow>
+</SciCumulus>

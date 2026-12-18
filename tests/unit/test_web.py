@@ -330,3 +330,13 @@ def test_passwords_are_hidden_from_the_interface() -> None:
     shown = hide_secrets(xml)
     assert "secret" not in shown and "AKIA" not in shown and 'token="t"' not in shown
     assert 'username="u"' in shown and 'port="5432"' in shown
+
+
+def test_the_interface_was_generated_from_this_api() -> None:
+    from scicumulus.web import openapi
+
+    committed = Path(__file__).parents[2] / "ui" / "openapi.json"
+    assert committed.read_text() == openapi.schema(), (
+        "ui/openapi.json is out of date: run 'uv run python -m scicumulus.web.openapi > ui/openapi.json' "
+        "and 'npm run types' in ui/"
+    )

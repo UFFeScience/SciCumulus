@@ -17,6 +17,10 @@ dependencies = [
 [project.optional-dependencies]
 docker = ["docker>=7.1"]
 aws = ["boto3>=1.35"]
+ui = [
+    "fastapi>=0.168.3",
+    "uvicorn>=0.58.0",
+]
 
 [project.scripts]
 scicumulus = "scicumulus.cli:main"
@@ -25,7 +29,9 @@ scicumulus = "scicumulus.cli:main"
 dev = [
     "boto3>=1.35",
     "docker>=7.1",
+    "fastapi>=0.168.3",
     "grpcio-tools>=1.86.1",
+    "httpx2>=2.18.1",
     "moto[ec2]>=5.1",
     "mypy>=1.13",
     "pytest>=8.3",
@@ -37,6 +43,7 @@ dev = [
     "types-docker>=7.2.0.20261217",
     "types-grpcio>=1.86.1.20261217",
     "types-protobuf>=7.36.2.20261217",
+    "uvicorn>=0.58.0",
 ]
 
 [build-system]

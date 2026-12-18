@@ -429,6 +429,63 @@ def _text(value: object) -> str:
     return str(value)
 
 
+# -- the web interface ------------------------------------------------------------------------------
+@main.command()
+@click.argument("paths", nargs=-1, type=click.Path(exists=True, path_type=Path))
+@click.option("--host", default="127.0.0.1", show_default=True, help="Address to listen on.")
+@click.option("--port", default=8000, show_default=True, type=click.IntRange(0, 65535), help="Port.")
+@click.option("--db", envvar="SCICUMULUS_DB", help=DB_HELP)
+@click.option(
+    "--read-only", is_flag=True, help="Only show provenance: do not save workflow files or start executions."
+)
+@click.option("--open/--no-open", "open_browser", default=False, help="Open the interface in a browser.")
+def ui(
+    paths: tuple[Path, ...], host: str, port: int, db: str | None, read_only: bool, open_browser: bool
+) -> None:
+    """Serve the web interface for the workflows found in PATHS (default: this folder).
+
+    PATHS are folders searched for SciCumulus.xml files, or the files themselves. Each workflow's
+    provenance is read where 'scicumulus run' keeps it: --db when given, else the SQLite store in
+    its experiment folder. Anyone who can reach the address can run commands through the workflows
+    it saves and starts, so it listens on this machine only unless --host says otherwise.
+    """
+    try:
+        import uvicorn
+
+        from scicumulus.web.api import STATIC, create_app
+        from scicumulus.web.workspace import Workspace
+    except ImportError as e:
+        raise click.ClickException(
+            f"the web interface needs the 'ui' extra ({e.name} is missing): "
+            "uv sync --extra ui, or pip install 'scicumulus[ui]'"
+        ) from e
+    workspace = Workspace(list(paths) or [Path.cwd()], db=db)
+    found = workspace.entries()
+    click.echo(
+        f"{len(found)} workflow{'s' if len(found) != 1 else ''} found in "
+        + ", ".join(map(str, workspace.paths))
+    )
+    if host not in ("127.0.0.1", "localhost", "::1") and not read_only:
+        click.echo(
+            f"warning: listening on {host}: whoever reaches it can save workflows and start executions "
+            "(their commands run as you); add --read-only to only show provenance",
+            err=True,
+        )
+    if not (STATIC / "index.html").is_file():
+        click.echo(
+            "note: the pages are not built (npm run build in ui/); only the API at /api is served", err=True
+        )
+    app = create_app(workspace, allow_changes=not read_only)
+    shown = f"[{host}]" if ":" in host else host
+    url = f"http://{shown}:{port}/"
+    click.echo(f"SciCumulus interface at {url} (Ctrl+C stops it)")
+    if open_browser:
+        import webbrowser
+
+        threading.Timer(1.0, webbrowser.open, args=(url,)).start()
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
 # -- cloud mode -------------------------------------------------------------------------------------
 @main.group()
 def cloud() -> None:

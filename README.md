@@ -71,8 +71,10 @@ plainly what is done, what is partial and what was left out.
 ## Quick start
 
 You need [uv](https://docs.astral.sh/uv/), which installs Python and SciCumulus on first use,
-and Java 8 or newer on your `PATH`, because the examples' programs are jar files. From the
-repository root:
+and Java 8 or newer on your `PATH`, because the examples' programs are jar files. Without
+Java the examples' activations fail; the web interface shows each one's standard error. On
+macOS, Homebrew's `openjdk` is not put on the `PATH` by itself:
+`export PATH="$(brew --prefix openjdk)/bin:$PATH"`. Then, from the repository root:
 
 ```bash
 uv run scicumulus run examples/example_1/SciCumulus.xml
